@@ -1,0 +1,20 @@
+[package]
+name = "freehand-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Freehand-style minimal agent harness in Rust: one bash tool, model-managed context"
+license = "MIT"
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "io-std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+dirs = "5"
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true
