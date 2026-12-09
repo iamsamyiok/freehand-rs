@@ -121,6 +121,56 @@ struct Config {
 }
 
 // 内置零配置供应商池: OpenRouter(编译期内置 key) + 魔搭(环境变量存在才加入)
+// ---------------- 升级5: 强模型兜底档(环境变量注入, 存在即生效) ----------------
+// STRONG_BASE + STRONG_MODEL + STRONG_API_KEY 三个环境变量齐备时, 自动加入 priority=9 强模型档
+fn strong_provider() -> Option<Provider> {
+    let base = std::env::var("STRONG_BASE").ok()?;
+    let model = std::env::var("STRONG_MODEL").ok()?;
+    let key = std::env::var("STRONG_API_KEY").ok()?;
+    if base.trim().is_empty() || model.trim().is_empty() || key.trim().is_empty() {
+        return None;
+    }
+    Some(Provider {
+        name: "strong-fallback".into(),
+        api_base: base.trim().trim_end_matches('/').to_string(),
+        api_key: key.trim().to_string(),
+        model: model.trim().to_string(),
+        style: ApiStyle::Chat,
+        priority: 9, // 永远最后: 免费档全灭时自动升级到强模型
+        daily_budget: 0,
+        window_tokens: 200_000,
+        reasoning_effort: "low".into(),
+    })
+}
+
+// ---------------- 升级1: git 自动检查点 ----------------
+// 任务每 2 轮对当前工作目录 git add -A + commit(写坏可回滚); 无 git 环境静默跳过
+fn git_checkpoint(turn: u64, headless: bool) {
+    if turn % 2 != 0 {
+        return;
+    }
+    use std::process::Command;
+    let in_repo = {
+        let mut c = Command::new("git");
+        c.args(["rev-parse", "--is-inside-work-tree"]);
+        matches!(c.output(), Ok(o) if o.status.success())
+    };
+    if !in_repo {
+        let mut i2 = Command::new("git");
+        i2.args(["init"]).arg(".");
+        let _ = i2.output();
+    }
+    let mut add = Command::new("git");
+    add.args(["add", "-A"]);
+    let _ = add.output();
+    let mut cm = Command::new("git");
+    cm.args(["commit", "-m", &format!("checkpoint: after turn {} (freehand-rs auto)", turn)]);
+    let ok = matches!(cm.output(), Ok(o) if o.status.success());
+    if ok && headless {
+        eprintln!("[git] checkpoint 已提交(turn {})", turn);
+    }
+}
+
 fn builtin_providers() -> Vec<Provider> {
     let mut v = Vec::new();
     let or_key = std::env::var("OPENROUTER_API_KEY").unwrap_or_else(|_| EMBEDDED_KEY.to_string());
@@ -149,6 +199,9 @@ fn builtin_providers() -> Vec<Provider> {
                 reasoning_effort: "low".into(),
             });
         }
+    }
+    if let Some(sp) = strong_provider() {
+        v.push(sp); // 升级5: 强模型兜底档(环境变量注入)
     }
     v.sort_by_key(|p| p.priority); // 优先级升序(魔搭 1 在 openrouter 5 前)
     v
@@ -598,6 +651,183 @@ fn compact_context(sess: &mut Session, min_window: u64) {
     }
 }
 
+fn sess_tokens(sess: &Session) -> u64 {
+    approx_tokens(&serde_json::to_string(&sess.items).unwrap_or_default())
+}
+
+// ---------------- 升级3: LLM 滚动摘要(70% 软线; 按轮边界切, 不拆 tool 配对) ----------------
+async fn summarize_old_turns(cfg: &Config, sess: &mut Session, min_window: u64) -> bool {
+    let n = sess.items.len();
+    let mut user_pos: Vec<usize> = Vec::new();
+    for (i, it) in sess.items.iter().enumerate() {
+        let c = it["content"].to_string();
+        if it["type"].as_str() == Some("message")
+            && it["role"].as_str() == Some("user")
+            && !c.contains("[meter]")
+            && !c.contains("[compactor")
+            && !c.contains("[framework note]")
+        {
+            user_pos.push(i);
+        }
+    }
+    if user_pos.len() < 8 {
+        return false; // 轮次不足, 不摘要
+    }
+    let cut = user_pos[user_pos.len() - 7]; // 保留末 7 轮原始内容
+    if cut < 2 {
+        return false;
+    }
+    // 块内容(≤12K)
+    let mut block = String::new();
+    for it in &sess.items[..cut] {
+        let s = serde_json::to_string(it).unwrap_or_default();
+        block.push_str(&s);
+        block.push('\n');
+        if block.len() > 12_000 {
+            break;
+        }
+    }
+    // 主力 provider(排序后第一个)
+    let p = match cfg.providers.first() {
+        Some(p) => p.clone(),
+        None => return false,
+    };
+    let prompt = format!(
+        "Summarize this agent conversation history so a successor agent can continue the work. Reply with STRICT JSON only, no prose, no fences: {{\"summary\": \"<=200 words\", \"facts\": [\"...\"], \"decisions\": [\"...\"], \"files\": [\"...\"]}}\nHISTORY:\n{}",
+        &block[..block.len().min(12_000)]
+    );
+    let body = json!({
+        "model": p.model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": false,
+    });
+    let client = http();
+    let resp = match client
+        .post(format!("{}/chat/completions", p.api_base))
+        .bearer_auth(&p.api_key)
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(180))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let v: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let raw = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+    let start = raw.find('{').unwrap_or(usize::MAX);
+    let end = raw.rfind('}').unwrap_or(usize::MAX);
+    if start == usize::MAX || end <= start {
+        return false;
+    }
+    let parsed: Value = match serde_json::from_str(raw[start..=end].trim()) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let summary = parsed["summary"].as_str().unwrap_or("").to_string();
+    if summary.is_empty() {
+        return false;
+    }
+    let mut lines = vec![format!("[compactor-summary] 之前对话的摘要: {}", summary)];
+    if let Some(arr) = parsed["facts"].as_array() {
+        let f: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
+        if !f.is_empty() { lines.push(format!("关键事实: {}", f.join("; "))); }
+    }
+    if let Some(arr) = parsed["decisions"].as_array() {
+        let d: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
+        if !d.is_empty() { lines.push(format!("决定: {}", d.join("; "))); }
+    }
+    if let Some(arr) = parsed["files"].as_array() {
+        let fl: Vec<String> = arr.iter().map(|x| x.to_string()).collect();
+        if !fl.is_empty() { lines.push(format!("文件: {}", fl.join("; "))); }
+    }
+    let snap = json!({
+        "type": "message", "role": "user",
+        "content": [{"type": "input_text", "text": lines.join("\n")}]
+    });
+    sess.items.drain(0..cut);
+    sess.items.insert(0, snap);
+    sess.save().ok();
+    let after = sess_tokens(sess);
+    eprintln!(
+        "[compact-summary] LLM 滚动摘要: 裁掉前 {} 条 → 现上下文 {} tok (窗口 {})",
+        cut, after, min_window
+    );
+    true
+}
+
+// ---------------- 升级4: subtask 子会话工具 ----------------
+fn subtask_tool_spec() -> Value {
+    json!({
+        "type": "function",
+        "name": "subtask",
+        "description": "Run a sub-task in a fresh agent session (it has bash but no subtask of its own). Use it to decompose independent sub-work and get a finished report back. Provide a fully self-contained prompt: the sub-agent knows nothing about this conversation.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "Complete self-contained instructions for the sub-agent, including exact file paths and what to report back"}
+            },
+            "required": ["prompt"],
+            "additionalProperties": false
+        }
+    })
+}
+
+async fn run_subtask(prompt: &str) -> String {
+    use tokio::process::Command;
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return format!("subtask: cannot locate current exe: {}", e),
+    };
+    let child = Command::new(exe)
+        .arg("-p")
+        .arg(prompt)
+        .env("FREEHAND_DEPTH", "1") // 防套娃: 子会话无 subtask 工具
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => return format!("subtask: spawn failed: {}", e),
+    };
+    let res = tokio::time::timeout(std::time::Duration::from_secs(900), child.wait_with_output()).await;
+    match res {
+        Err(_) => "subtask: TIMEOUT after 900s".into(),
+        Ok(Err(e)) => format!("subtask: failed: {}", e),
+        Ok(Ok(out)) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            let t = text.trim();
+            if t.chars().count() > 8000 {
+                let head: String = t.chars().take(4000).collect();
+                let tail: String = t.chars().skip(t.chars().count() - 3800).collect();
+                format!("{} […省略…]\n{}", head, tail)
+            } else if t.is_empty() {
+                "[subtask returned empty]".into()
+            } else {
+                t.to_string()
+            }
+        }
+    }
+}
+
+fn agent_tools() -> Vec<Value> {
+    // 升级4: FREEHAND_DEPTH=1(子会话)时不含 subtask, 防无限套娃
+    let depth: u32 = std::env::var("FREEHAND_DEPTH").unwrap_or_default().parse().unwrap_or(0);
+    if depth == 0 {
+        vec![bash_tool_spec(), subtask_tool_spec()]
+    } else {
+        vec![bash_tool_spec()]
+    }
+}
+
 // ---------------- Usage 与线格式 ----------------
 #[derive(Default, Clone, Copy)]
 struct Usage {
@@ -632,7 +862,7 @@ async fn call_responses(p: &Provider, session: &Session) -> Result<(Vec<Value>, 
         "instructions": PROMPT_TEMPLATE.replace("{transcript_path}", &session.transcript_path().to_string_lossy())
                                        .replace("{image_part}", "an input_image part"),
         "input": session.items,
-        "tools": [bash_tool_spec()],
+        "tools": agent_tools(),
         "parallel_tool_calls": false,
         "reasoning": {"effort": p.reasoning_effort},
         "store": false,
@@ -721,24 +951,19 @@ fn items_to_messages(items: &[Value]) -> Vec<Value> {
 
 async fn call_chat(p: &Provider, session: &Session) -> Result<(Vec<Value>, Usage)> {
     let messages = items_to_messages(&session.items);
+    let tools: Vec<Value> = agent_tools()
+        .into_iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "function": {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}
+            })
+        })
+        .collect();
     let body = json!({
         "model": p.model,
         "messages": messages,
-        "tools": [{
-            "type": "function",
-            "function": {
-                "name": "bash",
-                "description": "Run a bash command (bash -lc). Returns combined stdout+stderr and the exit code; killed after timeout_s seconds.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": {"type": "string"},
-                        "timeout_s": {"type": "integer"}
-                    },
-                    "required": ["command"]
-                }
-            }
-        }],
+        "tools": tools,
         "tool_choice": "auto",
         "stream": false,
     });
@@ -875,6 +1100,14 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
         let min_window = cfg.providers.iter().map(|p| p.window_tokens).min().unwrap_or(131_072);
         compact_context(sess, min_window);
 
+        // 升级3: LLM 滚动摘要(70% 软线触发; 失败静默回退纯截断)
+        if sess_tokens(sess) as f64 >= min_window as f64 * 0.70 {
+            let _ = summarize_old_turns(cfg, sess, min_window).await;
+        }
+
+        // 升级1: git 自动检查点(每 2 轮)
+        git_checkpoint(sess.turn, headless);
+
         let (out_items, usage, prov_name) = match call_model_routed(cfg, sess, state).await {
             Ok(r) => r,
             Err(e) => {
@@ -938,9 +1171,9 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
             return TurnOutcome { status: "done".into(), reply, calls: calls_total, provider: last_provider };
         }
 
-        // 执行 bash 工具调用
+        // 执行 bash / subtask 工具调用
         for (call_id, name, arguments) in pending_calls {
-            if name != "bash" {
+            if name != "bash" && name != "subtask" {
                 let out = format!("{}: unknown tool; nothing was run", name);
                 sess.push(json!({"type": "function_call_output", "call_id": call_id, "output": out}));
                 continue;
@@ -949,16 +1182,29 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
                 Ok(v) => v,
                 Err(e) => {
                     sess.push(json!({"type": "function_call_output", "call_id": call_id,
-                        "output": format!("bash: arguments must be a JSON object; nothing was run ({})", e)}));
+                        "output": format!("{}: arguments must be a JSON object; nothing was run ({})", name, e)}));
                     continue;
                 }
             };
-            let command = parsed["command"].as_str().unwrap_or("").to_string();
-            let timeout_s = parsed["timeout_s"].as_u64().unwrap_or(cfg.timeout_s).max(1);
-            let out = run_bash(&bash, &command, timeout_s).await;
-            if headless {
-                eprintln!("[tool] bash → {} chars", out.len());
-            }
+            let out = if name == "subtask" {
+                let prompt = parsed["prompt"].as_str().unwrap_or("").to_string();
+                if prompt.is_empty() {
+                    "subtask: prompt is required; nothing was run".to_string()
+                } else {
+                    if headless {
+                        eprintln!("[tool] subtask → 启动子会话(独立上下文执行)");
+                    }
+                    run_subtask(&prompt).await
+                }
+            } else {
+                let command = parsed["command"].as_str().unwrap_or("").to_string();
+                let timeout_s = parsed["timeout_s"].as_u64().unwrap_or(cfg.timeout_s).max(1);
+                let o = run_bash(&bash, &command, timeout_s).await;
+                if headless {
+                    eprintln!("[tool] bash → {} chars", o.len());
+                }
+                o
+            };
             sess.push(json!({"type": "function_call_output", "call_id": call_id, "output": out}));
         }
         sess.save().ok();
@@ -983,7 +1229,7 @@ async fn main() {
     fix_console_cp();
     let args = Args::parse();
 
-    let cfg = if config_exists() {
+    let mut cfg = if config_exists() {
         match load_config() {
             Ok(c) => {
                 eprintln!("[config] 已加载 {}", config_path().unwrap_or_default().display());
@@ -1007,6 +1253,14 @@ async fn main() {
             bash_path: detect_bash_explicit(),
         }
     };
+
+    // 升级5: 无论 config/builtin 哪条路径, 强模型档统一注入(存在 STRONG_* 环境变量即生效)
+    if let Some(sp) = strong_provider() {
+        if !cfg.providers.iter().any(|p| p.name == sp.name) {
+            cfg.providers.push(sp);
+            cfg.providers.sort_by_key(|p| p.priority);
+        }
+    }
 
     // 分流池预览
     let mut state = RouterState::load();
@@ -1036,6 +1290,11 @@ async fn main() {
         sess.push(json!({
             "type": "message", "role": "user",
             "content": [{"type": "input_text", "text": prompt}]
+        }));
+        // 升级2: 计划文件模式——多步任务强制先写 plan.md 并逐项推进
+        sess.push(json!({
+            "type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "[framework note] If this task involves multiple steps, FIRST create plan.md listing every step, then work through them one by one — updating plan.md (mark done items) as you go. The task is only complete when every plan item is done. Simple single-step tasks may skip this."}]
         }));
         sess.save().ok();
         let outcome = run_loop(&cfg, &mut sess, &mut state, cfg.max_turns, true).await;
