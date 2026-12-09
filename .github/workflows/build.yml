@@ -1,0 +1,43 @@
+name: Build binaries (Linux + Windows)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build (embedded key via encrypted secret)
+        run: cargo build --release
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_KEY }}
+      - name: Ubuntu smoke test (real API via embedded key)
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_KEY }}
+        run: |
+          cp target/release/freehand-rs ./fh && chmod +x fh
+          OUT=$(./fh -p 'Run: echo linux-smoke-ok — then tell me the exact output' 2>&1 | tail -4)
+          echo "$OUT"
+          echo "$OUT" | grep -q "linux-smoke-ok" && echo "SMOKE PASS" || { echo "SMOKE FAIL"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freehand-rs-linux-x64
+          path: target/release/freehand-rs
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build (embedded key via encrypted secret)
+        run: cargo build --release
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_KEY }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freehand-rs-windows-x64
+          path: target/release/freehand-rs.exe
