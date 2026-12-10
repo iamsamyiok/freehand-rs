@@ -146,7 +146,8 @@ fn strong_provider() -> Option<Provider> {
 // ---------------- 升级1: git 自动检查点 ----------------
 // 任务每 2 轮对当前工作目录 git add -A + commit(写坏可回滚); 无 git 环境静默跳过
 fn git_checkpoint(turn: u64, headless: bool) {
-    if turn % 2 != 0 {
+    // 仅无头模式做 git 检查点: 双击交互模式不做, 避免在用户目录(下载夹等)乱建 git 仓库
+    if !headless || turn % 2 != 0 {
         return;
     }
     use std::process::Command;
@@ -168,6 +169,114 @@ fn git_checkpoint(turn: u64, headless: bool) {
     let ok = matches!(cm.output(), Ok(o) if o.status.success());
     if ok && headless {
         eprintln!("[git] checkpoint 已提交(turn {})", turn);
+    }
+}
+
+// ---------------- 升级6: shell 自动降级(bash 无 → PowerShell, Windows 双击即用) ----------------
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ShellKind {
+    Bash,
+    PowerShell,
+}
+
+static SHELL_KIND: std::sync::OnceLock<ShellKind> = std::sync::OnceLock::new();
+
+fn shell_kind() -> ShellKind {
+    *SHELL_KIND.get_or_init(|| {
+        // 用户显式覆盖开关: FREEHAND_SHELL=powershell / bash
+        if let Ok(s) = std::env::var("FREEHAND_SHELL") {
+            if s.eq_ignore_ascii_case("powershell") {
+                return ShellKind::PowerShell;
+            }
+            if s.eq_ignore_ascii_case("bash") {
+                return ShellKind::Bash;
+            }
+        }
+        // bash 实际可用(Git Bash 安装/PATH 非 System32 命中) → Bash
+        let probe = resolve_bash(&None);
+        if probe != "bash" {
+            return ShellKind::Bash; // 找到了 Git Bash 真身
+        }
+        // 裸 "bash": 再验证一次是否真的能跑(Windows 裸 bash 常缺失/是 WSL 启动器)
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let ok = std::process::Command::new("bash")
+                .args(["-c", "echo ok"])
+                .creation_flags(0x08000000)
+                .output()
+                .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "ok")
+                .unwrap_or(false);
+            if ok {
+                return ShellKind::Bash;
+            }
+            return ShellKind::PowerShell; // Windows 必有 PowerShell
+        }
+        #[cfg(not(windows))]
+        {
+            ShellKind::Bash
+        }
+    })
+}
+
+fn shell_tool_spec(kind: ShellKind) -> Value {
+    let desc = match kind {
+        ShellKind::Bash => "Run a shell command (bash -lc). Returns combined stdout+stderr and the exit code; killed after timeout_s seconds. You can use curl for network requests (e.g. fetch weather/API data). For long jobs: nohup CMD > LOG 2>&1 & then read LOG later.".to_string(),
+        ShellKind::PowerShell => "Run a command via Windows PowerShell (powershell -NoProfile -Command). Returns combined output and exit code; killed after timeout_s seconds. Use PowerShell syntax (Get-Content, Invoke-RestMethod for network/API calls, $env: vars). For long jobs use Start-Process detached. The machine is Windows — paths like C:\\\\ work natively.".to_string(),
+    };
+    json!({
+        "type": "function",
+        "name": "shell",
+        "description": desc,
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "timeout_s": {"type": "integer", "description": "seconds before the command is killed"}
+            },
+            "required": ["command"],
+            "additionalProperties": false
+        }
+    })
+}
+
+async fn run_shell(kind: ShellKind, program: &str, command: &str, timeout_s: u64) -> String {
+    use tokio::process::Command;
+    let mut cmd = Command::new(program);
+    match kind {
+        ShellKind::Bash => {
+            cmd.arg("-lc").arg(command);
+        }
+        ShellKind::PowerShell => {
+            cmd.args(["-NoProfile", "-Command"]).arg(command);
+        }
+    }
+    let child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => return format!("shell: spawn failed: {}", e),
+    };
+    let res = tokio::time::timeout(std::time::Duration::from_secs(timeout_s), child.wait_with_output()).await;
+    match res {
+        Err(_) => format!(
+            "shell: TIMEOUT after {}s — the process was killed. For a long job, start it detached and log to a file, then read the log later.",
+            timeout_s
+        ),
+        Ok(Err(e)) => format!("shell: wait failed: {}", e),
+        Ok(Ok(out)) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            let code = out.status.code().unwrap_or(-1);
+            if text.trim().is_empty() {
+                format!("[exit code: {}]", code)
+            } else {
+                format!("{}\n[exit code: {}]", text.trim_end(), code)
+            }
+        }
     }
 }
 
@@ -821,10 +930,11 @@ async fn run_subtask(prompt: &str) -> String {
 fn agent_tools() -> Vec<Value> {
     // 升级4: FREEHAND_DEPTH=1(子会话)时不含 subtask, 防无限套娃
     let depth: u32 = std::env::var("FREEHAND_DEPTH").unwrap_or_default().parse().unwrap_or(0);
+    let shell_spec = shell_tool_spec(shell_kind());
     if depth == 0 {
-        vec![bash_tool_spec(), subtask_tool_spec()]
+        vec![shell_spec, subtask_tool_spec()]
     } else {
-        vec![bash_tool_spec()]
+        vec![shell_spec]
     }
 }
 
@@ -1085,7 +1195,11 @@ struct TurnOutcome {
 }
 
 async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max_turns: u64, headless: bool) -> TurnOutcome {
-    let bash = resolve_bash(&cfg.bash_path);
+    let kind = shell_kind();
+    let program = match kind {
+        ShellKind::Bash => resolve_bash(&cfg.bash_path),
+        ShellKind::PowerShell => "powershell".to_string(),
+    };
     let start_turn = sess.turn;
     let mut calls_total = 0u32;
     let mut last_provider = String::new();
@@ -1173,7 +1287,7 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
 
         // 执行 bash / subtask 工具调用
         for (call_id, name, arguments) in pending_calls {
-            if name != "bash" && name != "subtask" {
+            if name != "shell" && name != "bash" && name != "subtask" {
                 let out = format!("{}: unknown tool; nothing was run", name);
                 sess.push(json!({"type": "function_call_output", "call_id": call_id, "output": out}));
                 continue;
@@ -1199,9 +1313,9 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
             } else {
                 let command = parsed["command"].as_str().unwrap_or("").to_string();
                 let timeout_s = parsed["timeout_s"].as_u64().unwrap_or(cfg.timeout_s).max(1);
-                let o = run_bash(&bash, &command, timeout_s).await;
+                let o = run_shell(kind, &program, &command, timeout_s).await;
                 if headless {
-                    eprintln!("[tool] bash → {} chars", o.len());
+                    eprintln!("[tool] shell({:?}) → {} chars", kind, o.len());
                 }
                 o
             };
