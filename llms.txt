@@ -1,0 +1,32 @@
+# freehand-rs
+
+> Minimal Rust coding agent harness — one tool + model-managed context. Faithful Rust implementation of microsoft/FreeHand's "bitter lesson for agents". Single 6 MB Windows binary, works entirely on free API tiers (ModelScope 2000 calls/day + OpenRouter free pool).
+
+## Docs
+
+- [README (EN)](https://raw.githubusercontent.com/iamsamyiok/freehand-rs/main/README.md): features, commands, config, security model, origin disclosure
+- [README (中文)](https://raw.githubusercontent.com/iamsamyiok/freehand-rs/main/README.zh-CN.md): 中文说明
+- [Tutorial (EN)](https://raw.githubusercontent.com/iamsamyiok/freehand-rs/main/docs/TUTORIAL.en.md): 3-step beginner guide, FAQ
+- [新手教程 (中文)](https://raw.githubusercontent.com/iamsamyiok/freehand-rs/main/docs/TUTORIAL.md): 零基础三步上手
+
+## Install
+
+- [Windows x64 exe (zero-key build)](https://github.com/iamsamyiok/freehand-rs/releases/latest): portable, no installer
+- Setup: run `freehand-rs --setup` → paste free key → done
+- npm (coming): package name `freehand-rs`
+
+## Use as an MCP server
+
+- `freehand-rs --mcp-serve` exposes stdio MCP tools: `freehand_run_task` (delegate a coding task to the agent), `freehand_doctor` (self-check)
+- Add to any MCP client (Claude Desktop / Cursor / ZCode): command = `freehand-rs.exe`, args = `["--mcp-serve"]`
+- `server.json` in repo root: official MCP Registry metadata
+
+## Origin
+
+- Upstream idea: [microsoft/FreeHand](https://github.com/microsoft/FreeHand) (MIT, arXiv:2612.02442) — independent Rust rewrite + engineering extension, not affiliated
+- Engineering extras: multi-provider routing pool (circuit breaker/budget/self-learning), approval gate, parallel subtasks, MCP client, telemetry
+
+## Optional
+
+- [Config format](https://raw.githubusercontent.com/iamsamyiok/freehand-rs/main/README.md#configuration-optional): providers/hooks/mcpServers
+- [Telemetry & report](https://raw.githubusercontent.com/iamsamyiok/freehand-rs/main/README.md#all-commands): --doctor / --report / --serve dashboard

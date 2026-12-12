@@ -7,6 +7,7 @@
 
 mod config;
 mod mcp;
+mod mcpserver;
 mod ops;
 mod router;
 mod serve;
@@ -173,6 +174,10 @@ struct Args {
     /// 新手配置向导: 交互填写免费 key, 生成 ~/.freehand/keys.env
     #[arg(long)]
     setup: bool,
+
+    /// MCP stdio server 模式(供 MCP 客户端把本 agent 当工具调用)
+    #[arg(long)]
+    mcp_serve: bool,
 
     /// 危险命令放行(无头模式默认拦截; 交互模式改为逐条确认)
     #[arg(long)]
@@ -449,6 +454,10 @@ async fn main() {
     let args = Args::parse();
     if args.setup {
         run_setup();
+        return;
+    }
+    if args.mcp_serve {
+        if let Err(e) = mcpserver::serve().await { eprintln!("[mcp-serve] 异常退出: {e}"); }
         return;
     }
     if args.doctor {

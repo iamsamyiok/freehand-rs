@@ -1,0 +1,12 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.iamsamyiok/freehand-rs",
+  "title": "freehand-rs",
+  "description": "Minimal Rust coding agent harness (Microsoft FreeHand philosophy): delegate self-contained coding tasks to a headless agent with shell + file tools, or run a self-check. Works on free API tiers.",
+  "version": "0.4.0",
+  "websiteUrl": "https://github.com/iamsamyiok/freehand-rs",
+  "repository": {
+    "url": "https://github.com/iamsamyiok/freehand-rs",
+    "source": "github"
+  }
+}
