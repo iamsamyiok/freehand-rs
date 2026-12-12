@@ -23,6 +23,91 @@ use std::path::PathBuf;
 use tools::{resolve_bash, run_grep, run_read_file, run_edit_file, run_write_file, run_shell, run_subtask, truncate_output, ShellKind};
 
 // ---------------- Windows 控制台 UTF-8(中文输入输出) ----------------
+/// v5.6 小白友好: keys.env 自动加载(exe 目录 → ~/.freehand/keys.env; 不覆盖真实环境变量)
+fn load_keys_env() {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            paths.push(d.join("keys.env"));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        paths.push(home.join(".freehand/keys.env"));
+    }
+    for p in paths {
+        if let Ok(txt) = std::fs::read_to_string(&p) {
+            let mut loaded = 0usize;
+            for line in txt.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') { continue; }
+                if let Some((k, v)) = line.split_once('=') {
+                    let k = k.trim();
+                    let v = v.trim().trim_matches(|c| c == '"' || c == char::from(39));
+                    if !k.is_empty() && !v.is_empty() && std::env::var(k).is_err() {
+                        std::env::set_var(k, v);
+                        loaded += 1;
+                    }
+                }
+            }
+            if loaded > 0 {
+                eprintln!("[keys] 已从 {} 加载 {} 个密钥", p.display(), loaded);
+            }
+        }
+    }
+}
+
+/// v5.6 小白友好: --setup 交互向导, 生成 ~/.freehand/keys.env
+fn run_setup() {
+    println!("═══ freehand-rs 配置向导 ═══");
+    if let Some(home) = dirs::home_dir() {
+        println!("密钥将写入: {} (纯文本, 请勿外传/勿提交到任何仓库)", home.join(".freehand/keys.env").display());
+    }
+    println!("两个渠道都免费: OpenRouter(openrouter.ai/keys) · 魔搭(modelscope.cn, 每日2000次)");
+    println!("回车跳过不想填的项; 至少填一个即可使用。
+");
+    let ask = |prompt: &str| -> String {
+        print!("{} ", prompt);
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        line.trim().to_string()
+    };
+    let mut out = String::from("# freehand-rs 密钥配置(--setup 生成)
+# 注意: 本文件含密钥, 请勿外传、勿提交到任何仓库
+");
+    let or = ask("1/2 OpenRouter API Key:");
+    if !or.is_empty() { out.push_str(&format!("OPENROUTER_API_KEY={}
+", or)); }
+    let ms = ask("2/2 ModelScope Token(推荐, 每日2000次免费):");
+    if !ms.is_empty() { out.push_str(&format!("MODELSCOPE_API_TOKEN={}
+", ms)); }
+    if or.is_empty() && ms.is_empty() {
+        println!("两项都未填写, 未生成文件。");
+        return;
+    }
+    let strong = ask("可选: 强模型兜底 STRONG_BASE(回车跳过):");
+    if !strong.is_empty() {
+        out.push_str(&format!("STRONG_BASE={}
+", strong));
+        out.push_str(&format!("STRONG_MODEL={}
+", ask("可选: STRONG_MODEL:")));
+        out.push_str(&format!("STRONG_API_KEY={}
+", ask("可选: STRONG_API_KEY:")));
+    }
+    if let Some(home) = dirs::home_dir() {
+        let d = home.join(".freehand");
+        let _ = std::fs::create_dir_all(&d);
+        let p = d.join("keys.env");
+        std::fs::write(&p, out).expect("写 keys.env 失败");
+        println!("
+✓ 已写入 {}。
+现在可以直接使用:
+  freehand-rs -p \"你的任务\"
+自检:
+  freehand-rs --doctor", p.display());
+    }
+}
+
 fn fix_console_cp() {
     #[cfg(windows)]
     {
@@ -84,6 +169,10 @@ struct Args {
     /// 注入技能目录: 目录下所有 .md(SKILL.md 优先)拼入系统上下文, 上限 12KB
     #[arg(long)]
     skills: Option<String>,
+
+    /// 新手配置向导: 交互填写免费 key, 生成 ~/.freehand/keys.env
+    #[arg(long)]
+    setup: bool,
 
     /// 危险命令放行(无头模式默认拦截; 交互模式改为逐条确认)
     #[arg(long)]
@@ -356,7 +445,12 @@ fn print_products(sess: &Session) {
 #[tokio::main]
 async fn main() {
     fix_console_cp();
+    load_keys_env();
     let args = Args::parse();
+    if args.setup {
+        run_setup();
+        return;
+    }
     if args.doctor {
         ops::run_doctor().await;
         return;

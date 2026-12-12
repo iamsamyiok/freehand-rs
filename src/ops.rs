@@ -224,10 +224,10 @@ pub async fn run_doctor() {
     // 3) 密钥
     let or_k = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
     println!("{} OPENROUTER_API_KEY: {}", if or_k.trim().is_empty() { "⚠" } else { "✓" },
-        if or_k.trim().is_empty() { "未设置(内置 key 兜底)" } else { "已设置" });
+        if or_k.trim().is_empty() { "未设置 → 运行 freehand-rs --setup 交互填写(推荐)" } else { "已设置" });
     let ms_k = std::env::var("MODELSCOPE_API_TOKEN").unwrap_or_default();
     println!("{} MODELSCOPE_API_TOKEN: {}", if ms_k.trim().is_empty() { "⚠" } else { "✓" },
-        if ms_k.trim().is_empty() { "未设置(魔搭主力档不启用)" } else { "已设置" });
+        if ms_k.trim().is_empty() { "未设置 → 运行 freehand-rs --setup 交互填写(推荐, 每日2000次免费)" } else { "已设置" });
     // 3.5) MCP
     let mcp_n = crate::mcp::configured_count(&cfg);
     println!("{} MCP servers: {}", if mcp_n > 0 { "✓" } else { "—" }, mcp_n);
