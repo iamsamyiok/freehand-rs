@@ -94,3 +94,15 @@ bash tests/perf_bench.sh       # 6-dimension benchmark
 ## License
 
 MIT
+
+
+## Ecosystem (iamsamyiok)
+
+| Project | What it is |
+|---|---|
+| [learning-harness](https://github.com/iamsamyiok/learning-harness) | Python agent harness: learning is a proposal, deterministic acceptance, evidence-graded memory ([PyPI](https://pypi.org/project/learning-harness/)) |
+| [agents-chat-cli](https://github.com/iamsamyiok/agents-chat) | Multi-agent group-chat CLI (npm) |
+| [llm-resilience](https://www.npmjs.com/package/llm-resilience) | Zero-dependency LLM resilience layer for agents |
+| [skillhub](https://github.com/iamsamyiok/skillhub) | Curated agent skills collection |
+
+All MIT-licensed, local-first, free-model friendly.
