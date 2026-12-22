@@ -3,3 +3,4 @@ target/
 dist/
 meter.txt
 .cargo/
+pypi-shim/freehand_rs.egg-info/

@@ -1,0 +1,24 @@
+# PyPI shim 发布(tag v* 触发; sdist 装时从 GitHub Release 拉平台二进制)
+name: Publish PyPI shim
+on:
+  push:
+    tags: ["v*"]
+jobs:
+  pypi-publish:
+    runs-on: "ubuntu-22.04"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Inject tag version into shim
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          sed -i "s/^version = \".*\"/version = \"$VER\"/" pypi-shim/pyproject.toml
+          sed -i "s/SHIM_VERSION\", \".*\"/SHIM_VERSION\", \"$VER\"/" pypi-shim/setup.py
+      - name: Build sdist
+        run: |
+          pip install build twine
+          python -m build --sdist pypi-shim/ --outdir dist/
+      - name: Upload to PyPI
+        run: twine upload -u __token__ -p ${{ secrets.PYPI_API_TOKEN }} dist/*.tar.gz

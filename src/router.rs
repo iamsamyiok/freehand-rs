@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 // ---------------- HTTP 客户端复用(全局单例: 避免每轮 TLS 重新握手) ----------------
 static HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+static HTTP_CLIENT_NOPROXY: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
 
 pub fn http() -> &'static reqwest::Client {
     HTTP_CLIENT.get_or_init(|| {
@@ -17,6 +18,22 @@ pub fn http() -> &'static reqwest::Client {
             .build()
             .expect("reqwest client build")
     })
+}
+
+/// 国内端点专用: 绕系统代理直连(火山/魔搭等, no_proxy=true 的供应商走这里)
+pub fn http_noproxy() -> &'static reqwest::Client {
+    HTTP_CLIENT_NOPROXY.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .no_proxy()
+            .build()
+            .expect("reqwest noproxy client build")
+    })
+}
+
+#[inline]
+fn client_for(p: &Provider) -> &'static reqwest::Client {
+    if p.no_proxy { http_noproxy() } else { http() }
 }
 
 // ---------------- 跨进程分流状态(~/.freehand/state.json) ----------------
@@ -205,7 +222,7 @@ async fn call_responses(p: &Provider, session: &Session) -> Result<(Vec<Value>, 
         "store": false,
         "stream": false,
     });
-    let resp = http()
+    let resp = client_for(p)
         .post(format!("{}/responses", p.api_base))
         .bearer_auth(&p.api_key)
         .json(&body)
@@ -284,7 +301,7 @@ async fn call_chat(p: &Provider, session: &Session) -> Result<(Vec<Value>, Usage
         "tool_choice": "auto",
         "stream": false,
     });
-    let resp = http()
+    let resp = client_for(p)
         .post(format!("{}/chat/completions", p.api_base))
         .bearer_auth(&p.api_key)
         .json(&body)

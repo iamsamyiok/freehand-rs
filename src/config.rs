@@ -1,4 +1,4 @@
-// config.rs — 内置配置 / 供应商池 / 配置解析(v5.4)
+// config.rs — 内置配置 / 供应商池 / 配置解析(v5.7)
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -11,8 +11,22 @@ pub const EMBEDDED_KEY: &str = match option_env!("OPENROUTER_API_KEY") {
     None => "",
 };
 
+// 火山引擎 Agent Plan(付费): doubao-seed-2.1-turbo = 2.5x AFP 主力档; key 编译期内置(option_env!)
+pub const ARK_BASE: &str = "https://ark.cn-beijing.volces.com/api/plan/v3";
+pub const ARK_MODEL: &str = "doubao-seed-2.1-turbo";
+pub const EMBEDDED_ARK_KEY: &str = match option_env!("ARK_API_KEY") {
+    Some(k) => k,
+    None => "",
+};
+
 pub const MODELSCOPE_BASE: &str = "https://api-inference.modelscope.cn/v1";
 pub const MODELSCOPE_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
+
+/// 国内端点自动绕代理直连(模型门禁纪律: 国内 API 走 NO_PROXY 豁免)
+pub fn is_cn_endpoint(base: &str) -> bool {
+    const CN_HOSTS: [&str; 6] = ["volces.com", "bigmodel.cn", "modelscope.cn", "deepseek.com", "aliyuncs.com", "moonshot.cn"];
+    CN_HOSTS.iter().any(|h| base.contains(h))
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum ApiStyle {
@@ -31,6 +45,7 @@ pub struct Provider {
     pub daily_budget: u64,  // 0 = 无限制
     pub window_tokens: u64, // 上下文窗口(压缩钩子用; 默认 128K)
     pub reasoning_effort: String,
+    pub no_proxy: bool,     // true = 绕系统代理直连(国内端点)
 }
 
 #[derive(Clone, Debug)]
@@ -75,11 +90,28 @@ pub fn strong_provider() -> Option<Provider> {
         daily_budget: 0,
         window_tokens: 200_000,
         reasoning_effort: "low".into(),
+        no_proxy: false,
     })
 }
 
 pub fn builtin_providers() -> Vec<Provider> {
     let mut v = Vec::new();
+    // 火山引擎 Agent Plan 付费主力档(2.5x AFP doubao): key 编译期内置或环境变量, 存在即当池首
+    let ark_key = std::env::var("ARK_API_KEY").unwrap_or_else(|_| EMBEDDED_ARK_KEY.to_string());
+    if !ark_key.trim().is_empty() {
+        v.push(Provider {
+            name: "ark".into(),
+            api_base: ARK_BASE.into(),
+            api_key: ark_key.trim().to_string(),
+            model: ARK_MODEL.into(),
+            style: ApiStyle::Chat,
+            priority: 0,
+            daily_budget: 0,
+            window_tokens: 200_000,
+            reasoning_effort: "low".into(),
+            no_proxy: true, // 国内端点绕代理直连
+        });
+    }
     let or_key = std::env::var("OPENROUTER_API_KEY").unwrap_or_else(|_| EMBEDDED_KEY.to_string());
     v.push(Provider {
         name: "openrouter".into(),
@@ -91,6 +123,7 @@ pub fn builtin_providers() -> Vec<Provider> {
         daily_budget: 0,
         window_tokens: 1_000_000,
         reasoning_effort: "low".into(),
+        no_proxy: false,
     });
     if let Ok(ms) = std::env::var("MODELSCOPE_API_TOKEN") {
         if !ms.trim().is_empty() {
@@ -104,6 +137,7 @@ pub fn builtin_providers() -> Vec<Provider> {
                 daily_budget: 1900, // 留 5% 余量防账号级限速
                 window_tokens: 131_072,
                 reasoning_effort: "low".into(),
+                no_proxy: true,
             });
         }
     }
@@ -150,6 +184,7 @@ fn parse_provider(p: &Value, idx: usize) -> Result<Provider> {
         daily_budget: p.get("daily_budget").and_then(|v| v.as_u64()).unwrap_or(0),
         window_tokens: p.get("window_tokens").and_then(|v| v.as_u64()).unwrap_or(131_072),
         reasoning_effort: p.get("reasoning_effort").and_then(|v| v.as_str()).unwrap_or("medium").to_string(),
+        no_proxy: p.get("no_proxy").and_then(|v| v.as_bool()).unwrap_or_else(|| is_cn_endpoint(p.get("api_base").and_then(|v| v.as_str()).unwrap_or(""))),
     })
 }
 

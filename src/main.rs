@@ -1,4 +1,5 @@
-// freehand-rs v5.4 — Rust 极简 agent harness(单工具哲学 + 模型自管上下文)
+// freehand-rs v5.8 — Rust 极简 agent harness(单工具哲学 + 模型自管上下文)
+// v5.8: 火山 doubao 内置主力档 / /set show|reset 子命令 / doctor ARK 体检行 / 死代码清理
 // v5.3: 输出截断 / 停滞检测 / ntfy / --doctor / 缓存三源
 // v5.4: B1 模块化(config/session/router/tools/ops) | C1 read/write/edit_file | C2 grep
 //       A1 语义压缩(write/edit arguments 瘦身) | A3 路由成功率自学习 | A5 subtask 并行
@@ -106,6 +107,88 @@ fn run_setup() {
   freehand-rs -p \"你的任务\"
 自检:
   freehand-rs --doctor", p.display());
+    }
+}
+
+/// v5.8: /set 聊天中交互式 LLM 自定义配置 → 写 ~/.freehand/config.json 并热重载
+/// 子命令: /set show 查看当前分流池 | /set reset 删配置回内置档 | /set 直接进向导
+fn run_llm_set(cfg: &mut Config, sub: &str) {
+    if sub == "show" {
+        println!("═══ 当前分流池 ═══");
+        for p in &cfg.providers {
+            let key = if p.api_key.len() > 8 { format!("{}…", &p.api_key[..8]) } else { "(空)".into() };
+            println!("  {} {} @ {} [key {}] {}", p.name, p.model, p.api_base, key,
+                if p.no_proxy { "(直连)" } else { "(代理)" });
+        }
+        let path = config::config_path().map(|p| p.display().to_string()).unwrap_or_default();
+        println!("配置文件: {} (存在={})", path, config::config_exists());
+        return;
+    }
+    if sub == "reset" {
+        let path = config::config_path();
+        if let Ok(p) = &path {
+            if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        *cfg = config::default_config();
+        let head = cfg.providers.first().map(|p| format!("{}({})", p.name, p.model)).unwrap_or_default();
+        println!("✓ 已删除配置文件, 回到内置档: {}", head);
+        return;
+    }
+    println!("═══ LLM 自定义配置 ═══");
+    println!("═══ LLM 自定义配置 ═══");
+    let cur = cfg.providers.first()
+        .map(|p| format!("{}({} @ {})", p.name, p.model, p.api_base))
+        .unwrap_or_else(|| "(空)".into());
+    println!("当前主力: {}", cur);
+    println!("默认档 = 火山引擎 doubao-seed-2.1-turbo (ark.cn-beijing.volces.com)\n直接回车 = 沿用默认值\n");
+    let ask = |prompt: &str| -> String {
+        print!("{} ", prompt);
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        line.trim().to_string()
+    };
+    let base_in = ask("1/4 API 地址:");
+    let model_in = ask("2/4 模型名:");
+    let key_in = ask("3/4 API Key(回车=沿用当前):");
+    let style_in = ask("4/4 协议 1=chat(OpenAI兼容) 2=responses [1]:");
+    let base = if base_in.is_empty() { config::ARK_BASE.to_string() } else { base_in.trim_end_matches('/').to_string() };
+    let model = if model_in.is_empty() { config::ARK_MODEL.to_string() } else { model_in };
+    let key = if key_in.is_empty() {
+        cfg.providers.first().map(|p| p.api_key.clone()).unwrap_or_default()
+    } else {
+        key_in
+    };
+    if key.is_empty() {
+        println!("✗ 未提供 Key 且当前无可用 Key, 配置未保存");
+        return;
+    }
+    let style = if style_in.trim() == "2" || style_in.eq_ignore_ascii_case("responses") { "responses" } else { "chat" };
+    let raw = json!({
+        "providers": [{
+            "name": "custom", "api_base": base, "api_key": key, "model": model,
+            "style": style, "priority": 1, "window_tokens": 200_000
+        }]
+    });
+    let path = match config::config_path() {
+        Ok(p) => p,
+        Err(e) => { println!("✗ 无法定位配置目录: {}", e); return; }
+    };
+    if let Some(d) = path.parent() { let _ = std::fs::create_dir_all(d); }
+    if let Err(e) = std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap_or_default()) {
+        println!("✗ 写配置失败: {}", e);
+        return;
+    }
+    match config::load_config() {
+        Ok(c) => {
+            let head = c.providers.first().map(|p| format!("{}({} @ {})", p.name, p.model, p.api_base)).unwrap_or_default();
+            *cfg = c;
+            println!("✓ 已写入 {} 并生效: {}", path.display(), head);
+            println!("  下次启动自动加载此配置; 想改回内置档删除该文件即可");
+        }
+        Err(e) => println!("✗ 配置重载失败, 保持原配置: {}", e),
     }
 }
 
@@ -597,8 +680,8 @@ async fn main() {
             std::process::exit(1);
         }
     } else {
-        // 交互模式: 循环读入, exit/quit 退出
-        eprintln!("[chat] 交互模式: 输入任务后回车; exit 退出; 每轮自动选路");
+        // 交互模式: 循环读入, exit/quit 退出, /set 配置 LLM
+        eprintln!("[chat] 交互模式: 输入任务后回车; /set 配置LLM; exit 退出; 每轮自动选路");
         loop {
             print!("> ");
             let _ = std::io::stdout().flush();
@@ -613,12 +696,16 @@ async fn main() {
             if t == "exit" || t == "quit" {
                 break;
             }
+            if t == "/set" || t.starts_with("/set ") {
+                let sub = t.strip_prefix("/set").unwrap_or("").trim().to_string();
+                run_llm_set(&mut cfg, &sub);
+                continue;
+            }
             sess.push(json!({
                 "type": "message", "role": "user",
                 "content": [{"type": "input_text", "text": t}]
             }));
             sess.save().ok();
-            let task_start = sess.started.elapsed().as_millis();
             let outcome = run_loop(&cfg, &mut sess, &mut state, cfg.max_turns, false).await;
             if outcome.status == "error" {
                 println!("[错误] {}", outcome.reply);
@@ -632,7 +719,6 @@ async fn main() {
                     ("FREEHAND_FILES", sess.changed_files.join(",")),
                 ], "on_task_done").await;
             }
-            let _ = task_start;
         }
     }
 }

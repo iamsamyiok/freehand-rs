@@ -1,6 +1,6 @@
 // ops.rs — 通知 / 遥测(A2) / 报告 / doctor(含 D2 免费档新鲜度)(v5.4)
 use crate::config::{config_exists, load_config, default_config, Config, OPENROUTER_MODEL, OPENROUTER_BASE};
-use crate::router::{http, state_path};
+use crate::router::{http, http_noproxy, state_path};
 use crate::tools::{detect_bash_explicit, run_bash, shell_kind, ShellKind};
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
@@ -228,18 +228,30 @@ pub async fn run_doctor() {
     let ms_k = std::env::var("MODELSCOPE_API_TOKEN").unwrap_or_default();
     println!("{} MODELSCOPE_API_TOKEN: {}", if ms_k.trim().is_empty() { "⚠" } else { "✓" },
         if ms_k.trim().is_empty() { "未设置 → 运行 freehand-rs --setup 交互填写(推荐, 每日2000次免费)" } else { "已设置" });
+    let ark_k = std::env::var("ARK_API_KEY").unwrap_or_else(|_| crate::config::EMBEDDED_ARK_KEY.to_string());
+    println!("{} ARK_API_KEY: {}", if ark_k.trim().is_empty() { "—" } else { "✓" },
+        if ark_k.trim().is_empty() { "未配置(火山 doubao 主力档不可用, 免费档兜底)" } else { "已配置(env/编译期内置)" });
     // 3.5) MCP
     let mcp_n = crate::mcp::configured_count(&cfg);
     println!("{} MCP servers: {}", if mcp_n > 0 { "✓" } else { "—" }, mcp_n);
-    // 4) 各供应商网络探测
+    // 4) 各供应商网络探测(国内端点走直连客户端; Agent Plan 端点无 /models, 401/404 也算可达)
     for p in &cfg.providers {
         let url = format!("{}/models", p.api_base.trim_end_matches('/'));
-        let res = http().get(&url)
+        let client = if p.no_proxy { http_noproxy() } else { http() };
+        let res = client.get(&url)
             .header("Authorization", format!("Bearer {}", p.api_key))
             .timeout(std::time::Duration::from_secs(4))
             .send().await;
         match res {
-            Ok(r) => println!("✓ {}({}): HTTP {} 可达", p.name, p.model, r.status().as_u16()),
+            Ok(r) => {
+                let code = r.status().as_u16();
+                // Agent Plan 类端点不提供 GET /models(401/404), 端点可达即通过
+                if code == 401 || code == 404 {
+                    println!("✓ {}({}): 端点可达(无 /models 探测, 交由实际任务验证)", p.name, p.model);
+                } else {
+                    println!("✓ {}({}): HTTP {} 可达", p.name, p.model, code);
+                }
+            }
             Err(e) => println!("✗ {}({}): 不可达 — {}", p.name, p.model, e),
         }
     }

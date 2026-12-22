@@ -12,6 +12,19 @@ You give a task → the LLM autonomously calls tools, edits its own context file
 
 The insight behind [FreeHand](https://github.com/microsoft/FreeHand) (Microsoft Research, [arXiv:2612.02442](https://arxiv.org/abs/2612.02442)): **an agent's ceiling comes from model self-management, not framework features**. This repo ports that idea to a standalone Rust binary and adds production-grade engineering — without breaking the philosophy: *the framework makes no task-level decisions*.
 
+## Install (v0.6.0+ — pick your channel)
+
+```bash
+# GitHub Releases: download per-platform archive, or one-liner installers:
+#   Windows (PowerShell):  irm https://github.com/iamsamyiok/freehand-rs/releases/latest/download/freehand-rs-installer.ps1 | iex
+#   macOS / Linux (sh):    curl -fsSL https://github.com/iamsamyiok/freehand-rs/releases/latest/download/freehand-rs-installer.sh | sh
+cargo install freehand-rs          # crates.io (compiles from source)
+npm install -g freehand-rs         # npm sidecar — downloads the right binary for your OS/CPU at install time
+pip install freehand-rs            # PyPI shim — same fetch-at-install pattern, SHA256-verified
+```
+
+v0.6.0 highlights: built-in Volcano Engine doubao-seed-2.1-turbo provider slot (activate with `ARK_API_KEY`), `/set` wizard inside chat to switch LLM anytime (`/set show` / `/set reset`), auto direct-connect for CN endpoints, doctor now probes ARK.
+
 ## 3-step quick start (beginner-friendly, fill-your-key-and-go)
 
 ```bash

@@ -1,0 +1,19 @@
+# PyPI shim 模板 — 纯 Rust CLI 的 pip 渠道
+# 目录: pypi-shim/  →  pyproject.toml + setup.py(下载器)
+# 发布: python -m build --sdist && twine upload dist/* (PYPI_API_TOKEN, 或 Actions+Trusted Publisher)
+# 用户: pip install <name> → 安装时按平台从 GitHub Release 拉二进制 + SHA256 校验
+
+[project]
+name = "freehand-rs"                # ← 改: PyPI 包名(建议与 crate/npm 同名)
+version = "0.6.0"                   # ← 改: 与 git tag 同步
+description = "Minimal Rust coding agent harness (prebuilt binaries via GitHub Releases)"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "MIT"}
+
+[project.urls]
+Repository = "https://github.com/iamsamyiok/freehand-rs"   # ← 改
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
