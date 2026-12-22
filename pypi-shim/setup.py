@@ -83,7 +83,9 @@ try:
     from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
     class BDistWheel(_bdist_wheel):
         def run(self):
-            self.distribution.scripts.append(download_binary())
+            scripts = self.distribution.scripts or []   # 新版 setuptools 此属性可为 None
+            scripts.append(download_binary())
+            self.distribution.scripts = scripts
             super().run()
     CMDCLASS = {"bdist_wheel": BDistWheel}
 except ImportError:
@@ -92,7 +94,9 @@ except ImportError:
 from setuptools.command.install import install as _install
 class InstallBinary(_install):
     def run(self):
-        self.distribution.scripts.append(download_binary())
+        scripts = self.distribution.scripts or []
+        scripts.append(download_binary())
+        self.distribution.scripts = scripts
         super().run()
 CMDCLASS["install"] = InstallBinary
 
