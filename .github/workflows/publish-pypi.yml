@@ -29,5 +29,14 @@ jobs:
         run: |
           pip install build twine
           python -m build --sdist pypi-shim/ --outdir "$GITHUB_WORKSPACE/dist-out/"
+      - name: Locate sdist
+        id: find
+        run: |
+          echo "--- debug: dist-out contents ---"
+          ls -la "$GITHUB_WORKSPACE/dist-out/" || true
+          find "$GITHUB_WORKSPACE" -maxdepth 3 -name "*.tar.gz" | head -5 || true
+          SD=$(find "$GITHUB_WORKSPACE/dist-out" -name "*.tar.gz" 2>/dev/null | head -1)
+          [ -z "$SD" ] && SD=$(find "$GITHUB_WORKSPACE/pypi-shim" -name "*.tar.gz" 2>/dev/null | head -1)
+          echo "sdist=$SD" >> "$GITHUB_OUTPUT"
       - name: Upload to PyPI
-        run: twine upload -u __token__ -p ${{ secrets.PYPI_API_TOKEN }} --non-interactive "$GITHUB_WORKSPACE/dist-out"/*.tar.gz
+        run: twine upload -u __token__ -p ${{ secrets.PYPI_API_TOKEN }} --non-interactive --verbose "${{ steps.find.outputs.sdist }}"
