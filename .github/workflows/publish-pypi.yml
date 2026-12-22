@@ -40,4 +40,8 @@ jobs:
           SD=$(find /tmp/pydist -name "freehand_rs-*.tar.gz" | head -1)
           echo "sdist=$SD" >> "$GITHUB_OUTPUT"
       - name: Upload to PyPI
-        run: twine upload -u __token__ -p ${{ secrets.PYPI_API_TOKEN }} --non-interactive --verbose "${{ steps.find.outputs.sdist }}"
+        # K坑: 凭据必须走 env(TWINE_PASSWORD), -p 内联 secret 会破坏命令行致零位置参数(learning-harness 同款验证)
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: twine upload --non-interactive --verbose "${{ steps.find.outputs.sdist }}"
