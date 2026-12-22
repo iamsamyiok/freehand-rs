@@ -1,4 +1,5 @@
-// freehand-rs v5.8 — Rust 极简 agent harness(单工具哲学 + 模型自管上下文)
+// freehand-rs v5.9 — Rust 极简 agent harness(单工具哲学 + 模型自管上下文)
+// v5.9: meter 行带 provider 名 / /set 编辑当前值语义 / 向导去重
 // v5.8: 火山 doubao 内置主力档 / /set show|reset 子命令 / doctor ARK 体检行 / 死代码清理
 // v5.3: 输出截断 / 停滞检测 / ntfy / --doctor / 缓存三源
 // v5.4: B1 模块化(config/session/router/tools/ops) | C1 read/write/edit_file | C2 grep
@@ -136,13 +137,12 @@ fn run_llm_set(cfg: &mut Config, sub: &str) {
         println!("✓ 已删除配置文件, 回到内置档: {}", head);
         return;
     }
-    println!("═══ LLM 自定义配置 ═══");
-    println!("═══ LLM 自定义配置 ═══");
-    let cur = cfg.providers.first()
-        .map(|p| format!("{}({} @ {})", p.name, p.model, p.api_base))
-        .unwrap_or_else(|| "(空)".into());
-    println!("当前主力: {}", cur);
-    println!("默认档 = 火山引擎 doubao-seed-2.1-turbo (ark.cn-beijing.volces.com)\n直接回车 = 沿用默认值\n");
+    println!("═══ LLM 自定义配置(v0.6.1: 编辑当前值) ═══");
+    let (cur_base, cur_model) = cfg.providers.first()
+        .map(|p| (p.api_base.clone(), p.model.clone()))
+        .unwrap_or_else(|| (config::ARK_BASE.to_string(), config::ARK_MODEL.to_string()));
+    println!("当前主力: {} @ {}", cur_model, cur_base);
+    println!("直接回车 = 沿用当前值(首次无配置则回退火山 doubao 默认档)\n");
     let ask = |prompt: &str| -> String {
         print!("{} ", prompt);
         let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -154,8 +154,8 @@ fn run_llm_set(cfg: &mut Config, sub: &str) {
     let model_in = ask("2/4 模型名:");
     let key_in = ask("3/4 API Key(回车=沿用当前):");
     let style_in = ask("4/4 协议 1=chat(OpenAI兼容) 2=responses [1]:");
-    let base = if base_in.is_empty() { config::ARK_BASE.to_string() } else { base_in.trim_end_matches('/').to_string() };
-    let model = if model_in.is_empty() { config::ARK_MODEL.to_string() } else { model_in };
+    let base = if base_in.is_empty() { cur_base } else { base_in.trim_end_matches('/').to_string() };
+    let model = if model_in.is_empty() { cur_model } else { model_in };
     let key = if key_in.is_empty() {
         cfg.providers.first().map(|p| p.api_key.clone()).unwrap_or_default()
     } else {
@@ -363,8 +363,8 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
         // 计量行
         let elapsed = sess.started.elapsed().as_secs();
         let meter = format!(
-            "turn {} | ctx ~{} tok (approx) | in {} (cached {}) | out {} | cost n/a | elapsed {}s",
-            sess.turn, sess.ctx_tokens(), sess.in_tok, sess.cached_tok, sess.out_tok, elapsed
+            "turn {} via {} | ctx ~{} tok (approx) | in {} (cached {}) | out {} | cost n/a | elapsed {}s",
+            sess.turn, prov_name, sess.ctx_tokens(), sess.in_tok, sess.cached_tok, sess.out_tok, elapsed
         );
         if headless {
             eprintln!("[{}] {}", sess.turn, meter);

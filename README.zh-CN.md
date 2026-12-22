@@ -19,6 +19,19 @@
 - **可观测**：`--doctor` 自检（bash/网络/配置/密钥/免费档新鲜度）、`--report` 遥测聚合（成功率/缓存命中/供应商分布）、每轮 meter 行
 - **零配置起步**：内置 OpenRouter 免费档兜底 + 环境变量注入 ModelScope 主力档
 
+## 安装(v0.6.1+, 四渠道任选)
+
+```bash
+# GitHub Releases: 按平台下载压缩包, 或一键安装器
+#   Windows (PowerShell):  irm https://github.com/iamsamyiok/freehand-rs/releases/latest/download/freehand-rs-installer.ps1 | iex
+#   macOS / Linux (sh):    curl -fsSL https://github.com/iamsamyiok/freehand-rs/releases/latest/download/freehand-rs-installer.sh | sh
+cargo install freehand-rs          # crates.io(源码编译)
+npm install -g freehand-rs         # npm sidecar, 装时自动拉对应平台二进制
+pip install freehand-rs            # PyPI shim, 同款拉取模式(SHA256 校验)
+```
+
+v0.6.1 亮点: 每轮计量行显示服务供应商名; `/set` 改为"编辑当前值"语义(回车即沿用); 内置火山 doubao 供应商槽(设 `ARK_API_KEY` 即激活); 国内端点自动直连。
+
 ## 快速开始
 
 ```bash
