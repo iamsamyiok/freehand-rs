@@ -1,0 +1,12 @@
+name: macOS runner probe
+on:
+  workflow_dispatch:
+jobs:
+  arm:
+    runs-on: macos-14
+    steps:
+      - run: echo "macos-14 ARM alive on $(uname -m)"
+  intel:
+    runs-on: macos-13
+    steps:
+      - run: echo "macos-13 Intel alive on $(uname -m)"
