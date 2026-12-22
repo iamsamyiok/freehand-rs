@@ -31,7 +31,7 @@ def download_binary():
     target, ext = MAPPING[key]
     tag = f"v{VERSION}"
     base = f"https://github.com/{REPO}/releases/download/{tag}"
-    archive = f"{BIN_NAME}-v{VERSION}-{target}.{ext}"
+    archive = f"{BIN_NAME}-{target}.{ext}"   # cargo-dist 资产名不含版本号(版本只在 URL 路径)
     url = f"{base}/{archive}"
     print(f"[shim] 下载 {url}")
     data = fetch(url)
