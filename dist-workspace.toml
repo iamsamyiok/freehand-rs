@@ -18,5 +18,9 @@ install-path = "CARGO_HOME"
 # Whether to install an updater program
 install-updater = false
 
+# macos-14 ARM 池对本账号系统性 insta-cancel(2026-12-22 实证), 重映射到健康池
+[dist.github-custom-runners]
+"aarch64-apple-darwin" = "macos-15"
+
 [workspace]
 members = ["cargo:."]
