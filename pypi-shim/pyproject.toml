@@ -9,7 +9,7 @@ version = "0.6.0"                   # ← 改: 与 git tag 同步
 description = "Minimal Rust coding agent harness (prebuilt binaries via GitHub Releases)"
 readme = "README.md"
 requires-python = ">=3.8"
-license = {text = "MIT"}
+license = "MIT"
 
 [project.urls]
 Repository = "https://github.com/iamsamyiok/freehand-rs"   # ← 改
