@@ -1,5 +1,6 @@
 # PyPI shim 发布(tag v* 触发; sdist 装时从 GitHub Release 拉平台二进制)
-# K坑(12-22): build --outdir 相对"源目录"解析, tarball 会落在 pypi-shim/dist/ — 必须用 $GITHUB_WORKSPACE 绝对路径
+# K坑(12-22 三连): ①python -m build 的 --outdir 落盘位置不可靠(dist-out 空)→改 setup.py sdist --dist-dir
+# ②下载不能放 setup.py 模块级(任何 setup 命令都会跑) ③glob 可能零展开→用 find 显式单文件
 name: Publish PyPI shim
 on:
   push:
@@ -27,16 +28,14 @@ jobs:
           sed -i "s/SHIM_VERSION\", \"[^\"]*\"/SHIM_VERSION\", \"$VER\"/" pypi-shim/setup.py
       - name: Build sdist
         run: |
-          pip install build twine
-          python -m build --sdist pypi-shim/ --outdir "$GITHUB_WORKSPACE/dist-out/"
+          mkdir -p /tmp/pydist
+          cd pypi-shim
+          python setup.py sdist --dist-dir /tmp/pydist/
+          ls -la /tmp/pydist/
       - name: Locate sdist
         id: find
         run: |
-          echo "--- debug: dist-out contents ---"
-          ls -la "$GITHUB_WORKSPACE/dist-out/" || true
-          find "$GITHUB_WORKSPACE" -maxdepth 3 -name "*.tar.gz" | head -5 || true
-          SD=$(find "$GITHUB_WORKSPACE/dist-out" -name "*.tar.gz" 2>/dev/null | head -1)
-          [ -z "$SD" ] && SD=$(find "$GITHUB_WORKSPACE/pypi-shim" -name "*.tar.gz" 2>/dev/null | head -1)
+          SD=$(find /tmp/pydist -name "freehand_rs-*.tar.gz" | head -1)
           echo "sdist=$SD" >> "$GITHUB_OUTPUT"
       - name: Upload to PyPI
         run: twine upload -u __token__ -p ${{ secrets.PYPI_API_TOKEN }} --non-interactive --verbose "${{ steps.find.outputs.sdist }}"
