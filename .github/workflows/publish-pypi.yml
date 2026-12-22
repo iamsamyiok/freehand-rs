@@ -1,8 +1,15 @@
 # PyPI shim 发布(tag v* 触发; sdist 装时从 GitHub Release 拉平台二进制)
+# K坑(12-22): build --outdir 相对"源目录"解析, tarball 会落在 pypi-shim/dist/ — 必须用 $GITHUB_WORKSPACE 绝对路径
 name: Publish PyPI shim
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "version to publish (e.g. 0.6.0)"
+        required: true
+        type: string
 jobs:
   pypi-publish:
     runs-on: "ubuntu-22.04"
@@ -11,14 +18,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Inject tag version into shim
+      - name: Resolve version and inject into shim
         run: |
-          VER="${GITHUB_REF_NAME#v}"
-          sed -i "s/^version = \".*\"/version = \"$VER\"/" pypi-shim/pyproject.toml
-          sed -i "s/SHIM_VERSION\", \".*\"/SHIM_VERSION\", \"$VER\"/" pypi-shim/setup.py
+          VER="${{ inputs.version }}"
+          if [ -z "$VER" ]; then VER="${GITHUB_REF_NAME#v}"; fi
+          echo "publishing version $VER"
+          sed -i "s/^version = \"[^\"]*\"/version = \"$VER\"/" pypi-shim/pyproject.toml
+          sed -i "s/SHIM_VERSION\", \"[^\"]*\"/SHIM_VERSION\", \"$VER\"/" pypi-shim/setup.py
       - name: Build sdist
         run: |
           pip install build twine
-          python -m build --sdist pypi-shim/ --outdir dist/
+          python -m build --sdist pypi-shim/ --outdir "$GITHUB_WORKSPACE/dist-out/"
       - name: Upload to PyPI
-        run: twine upload -u __token__ -p ${{ secrets.PYPI_API_TOKEN }} dist/*.tar.gz
+        run: twine upload -u __token__ -p ${{ secrets.PYPI_API_TOKEN }} --non-interactive "$GITHUB_WORKSPACE/dist-out"/*.tar.gz
