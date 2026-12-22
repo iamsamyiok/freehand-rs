@@ -54,7 +54,7 @@ def download_binary():
         print(f"[shim] SHA256 校验通过 {actual[:16]}...")
     except StopIteration:
         print("[shim] SHA256SUMS 无此文件, 跳过校验(请人工核对)")
-    staging = os.path.join(os.getcwd(), "build", "shim-bin")
+    staging = os.path.join(tempfile.gettempdir(), f"freehand-shim-{VERSION}")   # 移出 build/: setuptools 会扫描 build/ 下的文件当 py 源码编译
     os.makedirs(staging, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
         apath = os.path.join(td, archive)
@@ -78,30 +78,43 @@ def download_binary():
             os.chmod(dest, 0o755)
     return dest
 
-# ---- 安装时钩子: 只有这两个命令触发下载 ----
-try:
-    from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
-    class BDistWheel(_bdist_wheel):
-        def run(self):
-            scripts = self.distribution.scripts or []   # 新版 setuptools 此属性可为 None
-            scripts.append(download_binary())
-            self.distribution.scripts = scripts
-            super().run()
-    CMDCLASS = {"bdist_wheel": BDistWheel}
-except ImportError:
-    CMDCLASS = {}
+# ---- 安装时钩子: wheel 构建后直接注入 .data/scripts ----
+# 设计: 不碰 setuptools 命令(build_scripts/import 路径在新版碎片化), 只挂 bdist_wheel
+# 注入 = 往 wheel zip 写 {pkg}.data/scripts/exe + 更新 RECORD; pip 安装时落到 Scripts 目录(PATH)
+import base64, glob, hashlib, zipfile
 
-from setuptools.command.install import install as _install
-class InstallBinary(_install):
+from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
+
+def _inject_into_wheel(whl_path, exe_path):
+    pkg = os.path.basename(whl_path).split("-")[0]
+    target = f"{pkg}.data/scripts/{os.path.basename(exe_path)}"
+    with zipfile.ZipFile(whl_path) as z:
+        data = {n: z.read(n) for n in z.namelist()}
+    record = next(n for n in data if n.endswith(".dist-info/RECORD"))  # dist-info 名带版本, 自动发现
+    rec = data.pop(record, b"").decode("utf-8", "replace")
+    blob = io.open(exe_path, "rb").read()
+    data[target] = blob
+    digest = base64.urlsafe_b64encode(hashlib.sha256(blob).digest()).rstrip(b"=").decode()
+    rec += f"{target},sha256={digest},{len(blob)}\n"
+    data[record] = rec.encode("utf-8")
+    with zipfile.ZipFile(whl_path, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, b in data.items():
+            z.writestr(n, b)
+
+class BDistWheel(_bdist_wheel):
     def run(self):
-        scripts = self.distribution.scripts or []
-        scripts.append(download_binary())
-        self.distribution.scripts = scripts
+        exe = download_binary()
         super().run()
-CMDCLASS["install"] = InstallBinary
+        dist_dir = getattr(self, "dist_dir", None) or "."
+        whls = glob.glob(os.path.join(dist_dir, "*.whl"))
+        if whls:
+            _inject_into_wheel(max(whls, key=os.path.getmtime), exe)
+            print(f"[shim] 已注入 {os.path.basename(exe)} → wheel .data/scripts")
+        else:
+            print("[shim] ⚠ 未找到构建产物 wheel")
 
 setuptools.setup(
-    name="freehand-rs",                 # <- 改: PyPI 包名
+    name="freehand-rs",
     version=VERSION,
     description="Minimal Rust coding agent harness (prebuilt binaries fetched from GitHub Releases at install)",
     long_description=io.open("README.md", encoding="utf-8").read() if os.path.exists("README.md") else "",
@@ -110,7 +123,7 @@ setuptools.setup(
     license="MIT",
     url=f"https://github.com/{REPO}",
     packages=[],
-    cmdclass=CMDCLASS,
+    cmdclass={"bdist_wheel": BDistWheel},
     classifiers=[
         "Environment :: Console",
         "Intended Audience :: Developers",
