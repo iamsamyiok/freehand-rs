@@ -28,6 +28,8 @@ jobs:
           sed -i "s/SHIM_VERSION\", \"[^\"]*\"/SHIM_VERSION\", \"$VER\"/" pypi-shim/setup.py
       - name: Build sdist
         run: |
+          pip install setuptools wheel
+          pip install setuptools wheel
           mkdir -p /tmp/pydist
           cd pypi-shim
           python setup.py sdist --dist-dir /tmp/pydist/
