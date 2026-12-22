@@ -35,9 +35,19 @@ def download_binary():
     url = f"{base}/{archive}"
     print(f"[shim] 下载 {url}")
     data = fetch(url)
-    try:  # SHA256 对账 Release 的 SHA256SUMS
-        sums = fetch(f"{base}/SHA256SUMS").decode()
-        expect = next(l.split()[0] for l in sums.splitlines() if archive in l)
+    try:  # SHA256 对账(cargo-dist 产物名=sha256.sum; 兼容单文件 .sha256)
+        expect = None
+        for sumfile in ("sha256.sum", f"{archive}.sha256"):
+            try:
+                txt = fetch(f"{base}/{sumfile}").decode()
+                lines = txt.splitlines() if sumfile == "sha256.sum" else [f"<hash>  {archive}"]
+                expect = next((l.split()[0] for l in lines if archive in l), None)
+                if expect:
+                    break
+            except Exception:
+                continue
+        if not expect:
+            raise StopIteration
         actual = hashlib.sha256(data).hexdigest()
         if expect != actual:
             sys.exit(f"[shim] SHA256 不符! expect={expect} actual={actual}")
