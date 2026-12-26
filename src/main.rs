@@ -1,4 +1,5 @@
-// freehand-rs v5.9 — Rust 极简 agent harness(单工具哲学 + 模型自管上下文)
+// freehand-rs v0.6.5(内部代号 v5.13) — Rust 极简 agent harness(单工具哲学 + 模型自管上下文)
+// v5.13: 取消/墙钟预算全链路抢占(LLM 调用+工具内 select) / 每任务工作目录 / 用法错误退出码 4
 // v5.9: meter 行带 provider 名 / /set 编辑当前值语义 / 向导去重
 // v5.8: 火山 doubao 内置主力档 / /set show|reset 子命令 / doctor ARK 体检行 / 死代码清理
 // v5.3: 输出截断 / 停滞检测 / ntfy / --doctor / 缓存三源
@@ -6,6 +7,7 @@
 //       A1 语义压缩(write/edit arguments 瘦身) | A3 路由成功率自学习 | A5 subtask 并行
 //       A2 遥测 JSONL + --report | C3 产物清单 | C4 hooks | C5 --skills 注入 | D2 免费档新鲜度
 // 用法: -p "任务" 无头 / -c 续会话 / --doctor 自检 / --report 遥测报告 / --skills <目录> 注入技能
+//       ctl submit|status|tail|wait|list|cancel|heartbeat|up|down — agent 控制面(常驻 daemon + 任务队列)
 
 mod config;
 mod ctl;
@@ -20,7 +22,7 @@ mod session;
 mod tools;
 
 use clap::Parser;
-use config::{config_exists, load_config, strong_provider, Config};
+use config::Config;
 use router::{call_model_routed, RouterState};
 use serde_json::{json, Value};
 use session::{sess_tokens, Session};
@@ -30,7 +32,10 @@ use tools::{resolve_bash, run_grep, run_read_file, run_edit_file, run_write_file
 
 // ---------------- Windows 控制台 UTF-8(中文输入输出) ----------------
 /// v5.6 小白友好: keys.env 自动加载(exe 目录 → ~/.freehand/keys.env; 不覆盖真实环境变量)
-fn load_keys_env() {
+/// reload=true(daemon 每任务): 只刷新"当初由本函数从文件载入"的那些 key, 真实环境变量仍然优先
+fn load_keys_env(reload: bool) {
+    static KEYS_FROM_FILE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    let managed = KEYS_FROM_FILE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
     let mut paths: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent() {
@@ -49,13 +54,16 @@ fn load_keys_env() {
                 if let Some((k, v)) = line.split_once('=') {
                     let k = k.trim();
                     let v = v.trim().trim_matches(|c| c == '"' || c == char::from(39));
-                    if !k.is_empty() && !v.is_empty() && std::env::var(k).is_err() {
+                    let from_file_before = managed.lock().unwrap().contains(k);
+                    let may_set = !k.is_empty() && !v.is_empty() && if reload { from_file_before } else { std::env::var(k).is_err() };
+                    if may_set {
                         std::env::set_var(k, v);
+                        managed.lock().unwrap().insert(k.to_string());
                         loaded += 1;
                     }
                 }
             }
-            if loaded > 0 {
+            if loaded > 0 && !reload {
                 eprintln!("[keys] 已从 {} 加载 {} 个密钥", p.display(), loaded);
             }
         }
@@ -272,28 +280,29 @@ fn fix_console_cp() {
 }
 
 // ---------------- git 自动检查点(每 2 轮, 仅无头模式) ----------------
+/// 始终在任务工作目录里跑: 否则 daemon 会在"启动它的那个目录"里 git add -A
 fn git_checkpoint(turn: u64, headless: bool) {
     if !headless || turn % 2 != 0 {
         return;
     }
     use std::process::Command;
-    let in_repo = {
+    let wd = events::task_workdir();
+    let git = |args: &[&str]| -> Option<std::process::Output> {
         let mut c = Command::new("git");
-        c.args(["rev-parse", "--is-inside-work-tree"]);
-        matches!(c.output(), Ok(o) if o.status.success())
+        c.args(args);
+        if let Some(w) = &wd {
+            c.current_dir(w);
+        }
+        c.output().ok()
     };
+    let in_repo = matches!(git(&["rev-parse", "--is-inside-work-tree"]), Some(ref o) if o.status.success());
     if !in_repo {
-        let mut i2 = Command::new("git");
-        i2.args(["init"]).arg(".");
-        let _ = i2.output();
+        let _ = git(&["init", "."]);
     }
-    let mut add = Command::new("git");
-    add.args(["add", "-A"]);
-    let _ = add.output();
-    let mut cm = Command::new("git");
-    cm.args(["commit", "-m", &format!("checkpoint: after turn {} (freehand-rs auto)", turn)]);
-    let ok = matches!(cm.output(), Ok(o) if o.status.success());
-    if ok && headless {
+    let _ = git(&["add", "-A"]);
+    let msg = format!("checkpoint: after turn {} (freehand-rs auto)", turn);
+    let ok = matches!(git(&["commit", "-m", &msg]), Some(ref o) if o.status.success());
+    if ok {
         eprintln!("[git] checkpoint 已提交(turn {})", turn);
     }
 }
@@ -355,10 +364,14 @@ struct Args {
     /// 本地状态面板: --serve [端口](默认 7788, 只读)
     #[arg(long, num_args = 0..=1, default_missing_value = "7788", value_name = "PORT")]
     serve: Option<u16>,
+
+    /// 每任务墙钟预算(秒): 到点即停; 默认取配置 task_timeout_s(1800), 0=不限
+    #[arg(long, value_name = "SECONDS")]
+    max_seconds: Option<u64>,
 }
 
 struct TurnOutcome {
-    status: String, // done | max_turns | stalled | error
+    status: String, // done | max_turns | stalled | error | cancelled | timeout
     reply: String,
     calls: u32,
     attempts: u32,
@@ -367,6 +380,8 @@ struct TurnOutcome {
 }
 
 // ---------------- 一轮循环: 调模型→消化→执行工具→循环 ----------------
+// 停止信号(取消位/墙钟预算)在三类 await 处抢占: LLM 调用、摘要、工具执行;
+// shell/subtask 在工具内部自行监听, 保证被杀的是整棵进程树
 async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max_turns: u64, headless: bool) -> TurnOutcome {
     let kind = tools::shell_kind();
     let program = match kind {
@@ -379,16 +394,30 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
     let mut providers_used: Vec<String> = Vec::new();
     let mut stall_streak = 0u32;
     let mut last_turn_out = String::new();
+    macro_rules! mk_outcome {
+        ($status:expr, $reply:expr) => {
+            TurnOutcome { status: $status.to_string(), reply: $reply, calls: calls_total, attempts: attempts_total, providers: providers_used, turns: sess.turn - start_turn }
+        };
+    }
+    macro_rules! stop_outcome {
+        ($s:expr) => {{
+            let s: events::Stop = $s;
+            events::emit("task_stop", json!({"reason": s.label(), "turn": sess.turn}));
+            match s {
+                events::Stop::Cancelled => mk_outcome!("cancelled", "cancelled by request".to_string()),
+                events::Stop::Timeout => mk_outcome!("timeout", "task exceeded its wall-clock budget (max_seconds)".to_string()),
+            }
+        }};
+    }
     loop {
         if sess.turn - start_turn >= max_turns {
-            return TurnOutcome { status: "max_turns".into(), reply: format!("max_turns={} reached", max_turns), calls: calls_total, attempts: attempts_total, providers: providers_used, turns: sess.turn - start_turn };
+            return mk_outcome!("max_turns", format!("max_turns={} reached", max_turns));
+        }
+        if let Some(s) = events::stop_reason() {
+            return stop_outcome!(s);
         }
         sess.turn += 1;
         sess.save().ok();
-        // A2A: 协作取消位(当前 turn 结束即停) + turn 事件
-        if events::is_cancelled() {
-            return TurnOutcome { status: "cancelled".into(), reply: "cancelled by request".into(), calls: calls_total, attempts: attempts_total, providers: providers_used, turns: sess.turn - start_turn };
-        }
         events::emit("turn_start", json!({"turn": sess.turn, "__patch": {"turn": sess.turn, "phase": "llm_call"}}));
 
         // 上下文压缩(硬阈值 85% × 最小窗口)
@@ -397,17 +426,22 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
 
         // LLM 滚动摘要(70% 软线触发; 失败静默回退纯截断)
         if sess_tokens(sess) as f64 >= min_window as f64 * 0.70 {
-            let _ = session::summarize_old_turns(cfg, sess, min_window).await;
+            tokio::select! {
+                r = session::summarize_old_turns(cfg, sess, min_window) => { let _ = r; }
+                s = events::stop_signal() => return stop_outcome!(s),
+            }
         }
 
         // git 自动检查点(每 2 轮)
         git_checkpoint(sess.turn, headless);
 
-        let (out_items, usage, prov_name, attempts) = match call_model_routed(cfg, sess, state).await {
-            Ok(r) => r,
-            Err(e) => {
-                return TurnOutcome { status: "error".into(), reply: format!("{}", e), calls: calls_total, attempts: attempts_total, providers: providers_used, turns: sess.turn - start_turn };
-            }
+        // LLM 调用与停止信号并联: 取消/预算到期立即返回, 不等供应商超时
+        let (out_items, usage, prov_name, attempts) = tokio::select! {
+            r = call_model_routed(cfg, sess, state) => match r {
+                Ok(r) => r,
+                Err(e) => return mk_outcome!("error", format!("{}", e)),
+            },
+            s = events::stop_signal() => return stop_outcome!(s),
         };
         attempts_total += attempts;
         providers_used.push(prov_name.clone());
@@ -465,90 +499,42 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
         sess.save().ok();
 
         if pending_calls.is_empty() {
-            return TurnOutcome { status: "done".into(), reply, calls: calls_total, attempts: attempts_total, providers: providers_used, turns: sess.turn - start_turn };
+            return mk_outcome!("done", reply);
         }
 
         // ── 工具执行: shell/file 类串行(有序依赖), subtask 并行(A5) ──
-        enum Pending { Bad(String), Shell(String, u64), Read(Value), Write(Value), Edit(Value), Grep(Value), WebSearch(Value), Sub(String), Mcp(String, Value) }
-        let mut classified: Vec<(String, String, Pending)> = Vec::new();
-        for (call_id, name, arguments) in &pending_calls {
-            let parsed: Value = match serde_json::from_str(arguments) {
-                Ok(v) => v,
-                Err(e) => {
-                    classified.push((call_id.clone(), name.clone(), Pending::Bad(format!("{}: arguments must be a JSON object; nothing was run ({})", name, e))));
-                    continue;
-                }
-            };
-            let p = match name.as_str() {
-                "subtask" => match parsed["prompt"].as_str() {
-                    Some(pr) if !pr.is_empty() => Pending::Sub(pr.to_string()),
-                    _ => Pending::Bad("subtask: prompt is required; nothing was run".into()),
-                },
-                "shell" | "bash" => Pending::Shell(
-                    parsed["command"].as_str().unwrap_or("").to_string(),
-                    parsed["timeout_s"].as_u64().unwrap_or(cfg.timeout_s).max(1),
-                ),
-                "read_file" => Pending::Read(parsed),
-                "write_file" => Pending::Write(parsed),
-                "edit_file" => Pending::Edit(parsed),
-                "grep" => Pending::Grep(parsed),
-                "web_search" => Pending::WebSearch(parsed),
-                n if n.starts_with("mcp_") => Pending::Mcp(n.to_string(), parsed),
-                other => Pending::Bad(format!("{}: unknown tool; nothing was run", other)),
-            };
-            classified.push((call_id.clone(), name.clone(), p));
-        }
+        let classified = classify_calls(&pending_calls, cfg);
 
         let mut outputs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        // 串行: shell / 文件 / grep(有序依赖)
-        for (call_id, tname, p) in &classified {
-            events::emit("tool_call", json!({"tool": tname, "call_id": call_id, "__patch": {"phase": format!("tool:{}", tname)}}));
-            let (out, changed): (String, Option<String>) = match p {
-                Pending::Bad(msg) => (msg.clone(), None),
-                Pending::Shell(command, timeout_s) => {
-                    // B4: 危险命令门禁(交互确认 / 无头拦截 / --yolo 放行)
-                    if let Some(why) = tools::is_dangerous(command) {
-                        let yolo = std::env::var("FREEHAND_YOLO").map(|v| v == "1").unwrap_or(false);
-                        let allowed = if yolo {
-                            eprintln!("[gate] --yolo 放行危险命令: {}", command);
-                            true
-                        } else if headless {
-                            false // 无头无人工确认, 默认拦截
-                        } else {
-                            confirm_interactive(command, &why)
-                        };
-                    if !allowed {
-                        eprintln!("[gate] 危险命令已拦截({}): {}", why, command);
-                        events::emit("gate_blocked", json!({"command": command, "why": why, "__patch": {"phase": "gate_blocked"}}));
-                            (
-                                format!("危险命令被拦截(原因: {}) — 命令未执行。若确需执行: 交互模式在确认提示输入 y; 无头模式加 --yolo 参数重跑", why),
-                                None,
-                            )
-                        } else {
-                            run_shell_arm(kind, &program, command, *timeout_s, headless).await
-                        }
-                    } else {
-                        run_shell_arm(kind, &program, command, *timeout_s, headless).await
+        // 串行: shell / 文件 / grep(有序依赖); 每个工具带 ≤200 字符脱敏摘要进事件流
+        for c in &classified {
+            events::emit("tool_call", json!({"tool": c.name, "call_id": c.id, "summary": events::tool_summary(&c.name, &c.args),
+                "__patch": {"phase": format!("tool:{}", c.name)}}));
+            let (out, changed) = match &c.p {
+                // shell 内部自己监听停止信号并杀整棵进程树, 外层不再并联(并联只能杀到直接子进程)
+                Pending::Shell(..) | Pending::Sub(_) => exec_tool(&c.p, kind, &program, headless).await,
+                _ => tokio::select! {
+                    o = exec_tool(&c.p, kind, &program, headless) => o,
+                    s = events::stop_signal() => {
+                        events::emit("tool_abort", json!({"tool": c.name, "reason": s.label()}));
+                        flush_call_outputs(sess, &pending_calls, &mut outputs);
+                        return stop_outcome!(s);
                     }
-                }
-                Pending::Read(v) => (run_read_file(v), None),
-                Pending::Write(v) => run_write_file(v),
-                Pending::Edit(v) => run_edit_file(v),
-                Pending::Grep(v) => (run_grep(v), None),
-                Pending::WebSearch(v) => (tools::run_web_search(v).await, None),
-                Pending::Mcp(ns, v) => (mcp::dispatch(ns, v.clone()).await, None),
-                Pending::Sub(_) => continue, // 并行阶段处理
+                },
             };
             if let Some(f) = changed {
                 sess.record_change(&f);
             }
-            outputs.insert(call_id.clone(), out);
+            if !matches!(c.p, Pending::Sub(_)) {
+                outputs.insert(c.id.clone(), out);
+            }
         }
         events::emit("tools_done", json!({"count": outputs.len(), "__patch": {"phase": "turn_end"}}));
-        // 并行: subtask
+
+        // 并行: subtask(停止信号触发时杀它们的整棵进程树, 子会话随即返回, 不会挂到 900s)
         let subs: Vec<(String, String)> = classified.iter()
-            .filter_map(|(cid, _tname, p)| match p {
-                Pending::Sub(prompt) => Some((cid.clone(), prompt.clone())),
+            .filter_map(|c| match &c.p {
+                Pending::Sub(prompt) => Some((c.id.clone(), prompt.clone())),
                 _ => None,
             })
             .collect();
@@ -556,15 +542,25 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
             if headless {
                 eprintln!("[tool] {} 个 subtask 并行执行", subs.len());
             }
-            let mut handles = Vec::new();
-            for (_, pr) in &subs {
-                let pr = pr.clone();
-                handles.push(tokio::spawn(async move { run_subtask(pr).await }));
-            }
+            let handles: Vec<tokio::task::JoinHandle<String>> = subs.iter()
+                .map(|(_, pr)| {
+                    let pr = pr.clone();
+                    tokio::spawn(async move { run_subtask(pr).await })
+                })
+                .collect();
+            let watcher = tokio::spawn(async move {
+                let s = events::stop_signal().await;
+                events::emit("tool_abort", json!({"tool": "subtask", "reason": s.label()}));
+                tools::kill_all_subtasks();
+            });
             let mut sub_out = Vec::new();
             for h in handles {
-                sub_out.push(h.await.unwrap_or_else(|_| "subtask: join failed".into()));
+                sub_out.push(match tokio::time::timeout(std::time::Duration::from_secs(960), h).await {
+                    Ok(Ok(s)) => s,
+                    _ => "subtask: join failed or timed out".to_string(),
+                });
             }
+            watcher.abort();
             for ((cid, _), out) in subs.iter().zip(sub_out.into_iter()) {
                 outputs.insert(cid.clone(), out);
             }
@@ -587,9 +583,7 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
             last_turn_out = out_accum.clone();
         }
         if stall_streak >= 5 {
-            return TurnOutcome { status: "stalled".into(),
-                reply: format!("连续 {} 轮工具输出完全相同, 判定执行停滞而终止。建议: 换任务表述 / 检查环境 / 拆小任务", stall_streak),
-                calls: calls_total, attempts: attempts_total, providers: providers_used, turns: sess.turn - start_turn };
+            return mk_outcome!("stalled", format!("连续 {} 轮工具输出完全相同, 判定执行停滞而终止。建议: 换任务表述 / 检查环境 / 拆小任务", stall_streak));
         }
 
         // C4: on_turn_end 钩子(配置了才跑; 失败不致命)
@@ -601,6 +595,92 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
             });
         }
         sess.save().ok();
+    }
+}
+
+// ---------------- 工具调用分类 + 单工具执行 ----------------
+enum Pending { Bad(String), Shell(String, u64), Read(Value), Write(Value), Edit(Value), Grep(Value), WebSearch(Value), Sub(String), Mcp(String, Value) }
+
+struct Call { id: String, name: String, args: Value, p: Pending }
+
+/// 模型给的 function_call → 待执行项(参数非法的不执行, 原样回错误说明)
+fn classify_calls(pending: &[(String, String, String)], cfg: &Config) -> Vec<Call> {
+    let mut out = Vec::new();
+    for (call_id, name, arguments) in pending {
+        let parsed: Value = match serde_json::from_str(arguments) {
+            Ok(v) => v,
+            Err(e) => {
+                out.push(Call {
+                    id: call_id.clone(),
+                    name: name.clone(),
+                    args: json!({"raw": arguments.chars().take(200).collect::<String>()}),
+                    p: Pending::Bad(format!("{}: arguments must be a JSON object; nothing was run ({})", name, e)),
+                });
+                continue;
+            }
+        };
+        let p = match name.as_str() {
+            "subtask" => match parsed["prompt"].as_str() {
+                Some(pr) if !pr.is_empty() => Pending::Sub(pr.to_string()),
+                _ => Pending::Bad("subtask: prompt is required; nothing was run".into()),
+            },
+            "shell" | "bash" => Pending::Shell(
+                parsed["command"].as_str().unwrap_or("").to_string(),
+                parsed["timeout_s"].as_u64().unwrap_or(cfg.timeout_s).max(1),
+            ),
+            "read_file" => Pending::Read(parsed.clone()),
+            "write_file" => Pending::Write(parsed.clone()),
+            "edit_file" => Pending::Edit(parsed.clone()),
+            "grep" => Pending::Grep(parsed.clone()),
+            "web_search" => Pending::WebSearch(parsed.clone()),
+            n if n.starts_with("mcp_") => Pending::Mcp(n.to_string(), parsed.clone()),
+            other => Pending::Bad(format!("{}: unknown tool; nothing was run", other)),
+        };
+        out.push(Call { id: call_id.clone(), name: name.clone(), args: parsed, p });
+    }
+    out
+}
+
+/// 中途停止时把工具结果补进 transcript(未执行的标注 not run), 保证 -c 续接时 tool 配对完整
+fn flush_call_outputs(sess: &mut Session, pending: &[(String, String, String)], outputs: &mut std::collections::HashMap<String, String>) {
+    for (call_id, _, _) in pending {
+        let out = outputs.remove(call_id).unwrap_or_else(|| "[not run: task stopped before this tool executed]".to_string());
+        sess.push(json!({"type": "function_call_output", "call_id": call_id, "output": truncate_output(&out)}));
+    }
+    sess.save().ok();
+}
+
+/// 执行单个工具(B4: 危险命令门禁在此)
+async fn exec_tool(p: &Pending, kind: ShellKind, program: &str, headless: bool) -> (String, Option<String>) {
+    match p {
+        Pending::Bad(msg) => (msg.clone(), None),
+        Pending::Shell(command, timeout_s) => {
+            // B4: 危险命令门禁(交互确认 / 无头拦截 / --yolo 放行)
+            if let Some(why) = tools::is_dangerous(command) {
+                let yolo = std::env::var("FREEHAND_YOLO").map(|v| v == "1").unwrap_or(false);
+                let allowed = if yolo {
+                    eprintln!("[gate] --yolo 放行危险命令: {}", command);
+                    true
+                } else if headless {
+                    false // 无头无人工确认, 默认拦截
+                } else {
+                    confirm_interactive(command, &why)
+                };
+                if !allowed {
+                    eprintln!("[gate] 危险命令已拦截({}): {}", why, command);
+                    events::emit("gate_blocked", json!({"command": events::redact(command), "why": why, "__patch": {"phase": "gate_blocked"}}));
+                    return (format!("危险命令被拦截(原因: {}) — 命令未执行。若确需执行: 交互模式在确认提示输入 y; 无头模式加 --yolo 参数重跑", why), None);
+                }
+            }
+            run_shell_arm(kind, program, command, *timeout_s, headless).await
+        }
+        Pending::Read(v) => (run_read_file(v), None),
+        Pending::Write(v) => run_write_file(v),
+        Pending::Edit(v) => run_edit_file(v),
+        Pending::Grep(v) => (run_grep(v), None),
+        Pending::WebSearch(v) => (tools::run_web_search(v).await, None),
+        Pending::Mcp(ns, v) => (mcp::dispatch(ns, v.clone()).await, None),
+        Pending::Sub(_) => (String::new(), None), // 并行阶段处理
     }
 }
 
@@ -630,8 +710,16 @@ fn print_products(sess: &Session) {
 #[tokio::main]
 async fn main() {
     fix_console_cp();
-    load_keys_env();
-    let args = Args::parse();
+    load_keys_env(false);
+    let args = match Args::try_parse() {
+        Ok(a) => a,
+        Err(e) => {
+            // 退出码契约: 用法错误=4(clap 默认的 2 已保留给"daemon 不可达"); --help/--version 仍为 0
+            let code = if matches!(e.kind(), clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion) { 0 } else { 4 };
+            let _ = e.print();
+            std::process::exit(code);
+        }
+    };
     if args.setup {
         run_setup().await;
         return;
@@ -657,35 +745,17 @@ async fn main() {
         return;
     }
     if let Some(port) = args.serve {
-        serve::serve(port).await;
+        if let Err(e) = serve::serve(port).await {
+            eprintln!("[serve] 异常退出: {}", e);
+        }
         return;
     }
     if args.yolo {
         std::env::set_var("FREEHAND_YOLO", "1");
     }
 
-    let mut cfg = if config_exists() {
-        match load_config() {
-            Ok(c) => {
-                eprintln!("[config] 已加载 {}", config::config_path().unwrap_or_default().display());
-                c
-            }
-            Err(e) => {
-                eprintln!("[config] 配置解析失败, 使用内置免费档: {}", e);
-                config::default_config()
-            }
-        }
-    } else {
-        config::default_config()
-    };
-
-    // 强模型档统一注入(存在 STRONG_* 环境变量即生效)
-    if let Some(sp) = strong_provider() {
-        if !cfg.providers.iter().any(|p| p.name == sp.name) {
-            cfg.providers.push(sp);
-            cfg.providers.sort_by_key(|p| p.priority);
-        }
-    }
+    // 配置(文件/内置档 + 强模型档注入): 无头/交互/daemon 三种入口同一加载路径
+    let mut cfg = config::load_config_full();
 
     // C6: MCP server 连接(配置驱动, 默认无 → 零开销)
     let (mcp_c, mcp_t) = mcp::init_from_config(&cfg).await;
@@ -753,7 +823,11 @@ async fn main() {
             "content": [{"type": "input_text", "text": "[framework note] If this task involves multiple steps, FIRST create plan.md listing every step, then work through them one by one — updating plan.md (mark done items) as you go. The task is only complete when every plan item is done. Simple single-step tasks may skip this."}]
         }));
         sess.save().ok();
+        // 任务上下文(不落盘): 取消位 + 墙钟预算; 默认取配置 task_timeout_s, --max-seconds 覆盖, 0=不限
+        let budget = args.max_seconds.unwrap_or(cfg.task_timeout_s);
+        events::begin_task(&format!("h-{:x}", events::now_ms()), &prompt, None, budget, false);
         let outcome = run_loop(&cfg, &mut sess, &mut state, cfg.max_turns, true).await;
+        events::end_task(&outcome.status, Some(&outcome), None);
         println!("{}", outcome.reply);
         print_products(&sess);
         // C4: on_task_done 钩子
@@ -811,7 +885,10 @@ async fn main() {
                 "content": [{"type": "input_text", "text": t}]
             }));
             sess.save().ok();
+            // 交互模式不限预算(用户在场, Ctrl+C 可停), 仍建上下文保证每轮从干净状态起步
+            events::begin_task(&format!("i-{:x}", events::now_ms()), &t, None, 0, false);
             let outcome = run_loop(&cfg, &mut sess, &mut state, cfg.max_turns, false).await;
+            events::end_task(&outcome.status, Some(&outcome), None);
             if outcome.status == "error" {
                 println!("[错误] {}", outcome.reply);
             } else {

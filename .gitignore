@@ -4,3 +4,8 @@ dist/
 meter.txt
 .cargo/
 pypi-shim/freehand_rs.egg-info/
+
+# 本机构建辅助脚本(私有: 引用本机 vcvarsall / vault 路径, 不进仓库)
+build_local.cmd
+check.cmd
+test_local.cmd

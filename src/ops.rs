@@ -211,7 +211,7 @@ pub async fn run_doctor() {
     } else {
         match load_config() {
             Ok(c) => {
-                println!("✓ 配置: {} 个供应商, max_turns={}, timeout={}s, hooks={}", c.providers.len(), c.max_turns, c.timeout_s,
+                println!("✓ 配置: {} 个供应商, max_turns={}, shell_timeout={}s, llm_timeout={}s, task_budget={}s, hooks={}", c.providers.len(), c.max_turns, c.timeout_s, c.llm_timeout_s, c.task_timeout_s,
                     if c.hooks.on_task_done.is_some() || c.hooks.on_turn_end.is_some() { "已配置" } else { "无" });
                 c
             }
@@ -231,6 +231,9 @@ pub async fn run_doctor() {
     let ark_k = std::env::var("ARK_API_KEY").unwrap_or_else(|_| crate::config::EMBEDDED_ARK_KEY.to_string());
     println!("{} ARK_API_KEY: {}", if ark_k.trim().is_empty() { "—" } else { "✓" },
         if ark_k.trim().is_empty() { "未配置(火山 doubao 主力档不可用, 免费档兜底)" } else { "已配置(env/编译期内置)" });
+    let sf_k = std::env::var("SILICONFLOW_API_KEY").unwrap_or_else(|_| crate::config::EMBEDDED_SF_KEY.to_string());
+    println!("{} SILICONFLOW_API_KEY: {}", if sf_k.trim().is_empty() { "⚠" } else { "✓" },
+        if sf_k.trim().is_empty() { "未配置(硅基流动免费接棒档不可用)" } else { "已配置(env/编译期内置)" });
     // 3.5) MCP
     let mcp_n = crate::mcp::configured_count(&cfg);
     println!("{} MCP servers: {}", if mcp_n > 0 { "✓" } else { "—" }, mcp_n);

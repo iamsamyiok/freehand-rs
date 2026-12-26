@@ -42,7 +42,7 @@ impl McpServer {
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "freehand-rs", "version": "0.3.0"}
+                "clientInfo": {"name": "freehand-rs", "version": env!("CARGO_PKG_VERSION")}
             }
         });
         srv.next_id += 1;

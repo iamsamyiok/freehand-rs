@@ -49,6 +49,19 @@ impl Session {
             std::fs::create_dir_all(&d)?;
             d
         };
+        Self::open(dir)
+    }
+
+    /// 按名字建/续会话(daemon 每任务一个: sess-<task_id>, 与任务目录一一对应)
+    pub fn named(home: &Path, name: &str) -> Result<Session> {
+        let sess_root = home.join(".freehand/sessions");
+        std::fs::create_dir_all(&sess_root)?;
+        let dir = sess_root.join(name);
+        std::fs::create_dir_all(&dir)?;
+        Self::open(dir)
+    }
+
+    fn open(dir: PathBuf) -> Result<Session> {
         let transcript = dir.join("transcript.json");
         let items = if transcript.exists() {
             let v: Value = serde_json::from_str(&std::fs::read_to_string(&transcript)?)?;
@@ -81,7 +94,8 @@ impl Session {
 
     pub fn save(&self) -> Result<()> {
         let path = self.transcript_path();
-        std::fs::write(&path, serde_json::to_string_pretty(&json!({ "items": self.items }))?);
+        let text = serde_json::to_string_pretty(&json!({ "items": self.items }))?;
+        std::fs::write(&path, text)?;
         Ok(())
     }
 
@@ -266,7 +280,6 @@ pub fn compact_context(sess: &mut Session, min_window: u64) {
 
 // ---------------- LLM 滚动摘要(70% 软线; 按轮边界切, 不拆 tool 配对) ----------------
 pub async fn summarize_old_turns(cfg: &Config, sess: &mut Session, min_window: u64) -> bool {
-    let n = sess.items.len();
     let mut user_pos: Vec<usize> = Vec::new();
     for (i, it) in sess.items.iter().enumerate() {
         let c = it["content"].to_string();
@@ -309,12 +322,13 @@ pub async fn summarize_old_turns(cfg: &Config, sess: &mut Session, min_window: u
         "messages": [{"role": "user", "content": prompt}],
         "stream": false,
     });
-    let client = crate::router::http();
+    // 国内端点走直连客户端(原一律走代理客户端: 系统代理断链时摘要静默失败)
+    let client = crate::router::client_for(&p);
     let resp = match client
         .post(format!("{}/chat/completions", p.api_base))
         .bearer_auth(&p.api_key)
         .json(&body)
-        .timeout(std::time::Duration::from_secs(180))
+        .timeout(std::time::Duration::from_secs(p.llm_timeout_s.clamp(5, 180)))
         .send()
         .await
     {

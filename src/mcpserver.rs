@@ -5,7 +5,7 @@
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::io::Write;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "freehand-rs";
@@ -49,7 +49,7 @@ async fn run_tool(name: &str, args: &Value) -> Result<String> {
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true)
                 .spawn();
-            let mut child = child.map_err(|e| anyhow::anyhow!("spawn: {e}"))?;
+            let child = child.map_err(|e| anyhow::anyhow!("spawn: {e}"))?;
             let res = tokio::time::timeout(std::time::Duration::from_secs(timeout), child.wait_with_output()).await;
             match res {
                 Err(_) => Ok(format!("freehand_run_task: TIMEOUT after {timeout}s")),
@@ -79,7 +79,7 @@ async fn run_tool(name: &str, args: &Value) -> Result<String> {
                 .stderr(std::process::Stdio::null())
                 .kill_on_drop(true)
                 .spawn();
-            let mut child = child.map_err(|e| anyhow::anyhow!("spawn: {e}"))?;
+            let child = child.map_err(|e| anyhow::anyhow!("spawn: {e}"))?;
             let res = tokio::time::timeout(std::time::Duration::from_secs(60), child.wait_with_output()).await;
             match res {
                 Err(_) => Ok("freehand_doctor: TIMEOUT".into()),

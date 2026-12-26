@@ -1,5 +1,7 @@
 // router.rs — 多供应商分流(v5.4): 优先级池 + 熔断/预算 + A3 成功率自学习重排序
+// v0.6.5: 单次请求超时可配(原硬编码 600s); 失败/重试/切换全部进事件流(llm_try/llm_error/route_switch)
 use crate::config::{ApiStyle, Config, Provider};
+use crate::events;
 use crate::session::Session;
 use crate::tools::agent_tools;
 use crate::tools::PROMPT_TEMPLATE;
@@ -32,7 +34,7 @@ pub fn http_noproxy() -> &'static reqwest::Client {
 }
 
 #[inline]
-fn client_for(p: &Provider) -> &'static reqwest::Client {
+pub fn client_for(p: &Provider) -> &'static reqwest::Client {
     if p.no_proxy { http_noproxy() } else { http() }
 }
 
@@ -155,7 +157,7 @@ enum ErrClass {
     Switch, // 配额/模型不可用: 冷却后切下一家
 }
 
-fn classify_status(status: u16, body: &str) -> ErrClass {
+fn classify_status(status: u16, _body: &str) -> ErrClass {
     match status {
         429 => ErrClass::Retry,
         401 | 403 | 404 => ErrClass::Switch,
@@ -164,6 +166,11 @@ fn classify_status(status: u16, body: &str) -> ErrClass {
         500..=599 => ErrClass::Retry,
         _ => ErrClass::Retry,
     }
+}
+
+/// 从错误文本提取 HTTP 状态码("HTTP 429 from ..."); 无则 None(网络错误/超时/BODY-ERROR)
+fn http_code(msg: &str) -> Option<u16> {
+    msg.strip_prefix("HTTP ").and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()).and_then(|s| s.parse::<u16>().ok())
 }
 
 fn cooldown_secs(status: u16) -> u64 {
@@ -202,14 +209,6 @@ pub struct Usage {
     pub out_tok: u64,
 }
 
-impl Usage {
-    pub fn add(&mut self, o: &Usage) {
-        self.in_tok += o.in_tok;
-        self.cached += o.cached;
-        self.out_tok += o.out_tok;
-    }
-}
-
 async fn call_responses(p: &Provider, session: &Session) -> Result<(Vec<Value>, Usage)> {
     let body = json!({
         "model": p.model,
@@ -226,7 +225,7 @@ async fn call_responses(p: &Provider, session: &Session) -> Result<(Vec<Value>, 
         .post(format!("{}/responses", p.api_base))
         .bearer_auth(&p.api_key)
         .json(&body)
-        .timeout(std::time::Duration::from_secs(600))
+        .timeout(std::time::Duration::from_secs(p.llm_timeout_s.max(5)))
         .send()
         .await
         .context("LLM 请求失败")?;
@@ -305,7 +304,7 @@ async fn call_chat(p: &Provider, session: &Session) -> Result<(Vec<Value>, Usage
         .post(format!("{}/chat/completions", p.api_base))
         .bearer_auth(&p.api_key)
         .json(&body)
-        .timeout(std::time::Duration::from_secs(600))
+        .timeout(std::time::Duration::from_secs(p.llm_timeout_s.max(5)))
         .send()
         .await
         .context("LLM 请求失败")?;
@@ -347,6 +346,7 @@ async fn call_chat(p: &Provider, session: &Session) -> Result<(Vec<Value>, Usage
 }
 
 // ---------------- 分流调用: 自学习排序池逐家尝试 + 类别感知重试 ----------------
+// 每次尝试/失败/切换都落事件: 排队方看事件流即知"卡在哪家第几次", 不必靠猜
 pub async fn call_model_routed(
     cfg: &Config,
     sess: &Session,
@@ -355,15 +355,21 @@ pub async fn call_model_routed(
     let pool = ordered_pool(&cfg.providers, state);
     let mut last_err = String::new();
     let mut attempts_total = 0u32;
+    let mut last_failed: Option<String> = None;
 
     for (rank, p) in pool.iter().enumerate() {
         if !state.available(p) {
             eprintln!("[route] {} 跳过(冷却中或预算尽)", p.name);
+            events::emit("route_skip", json!({"provider": p.name, "reason": "cooldown-or-budget"}));
             continue;
+        }
+        if let Some(from) = last_failed.take() {
+            events::emit("route_switch", json!({"from": from, "to": p.name, "reason": last_err}));
         }
         // 同一家: 最多 3 次尝试(1 + 2 重试), 仅 Retry 类才重试
         for attempt in 0..3u32 {
             attempts_total += 1;
+            events::emit("llm_try", json!({"provider": p.name, "attempt": attempt + 1, "rank": rank + 1, "timeout_s": p.llm_timeout_s}));
             let r = match p.style {
                 ApiStyle::Responses => call_responses(p, sess).await,
                 ApiStyle::Chat => call_chat(p, sess).await,
@@ -377,29 +383,33 @@ pub async fn call_model_routed(
                     return Ok((items, usage, p.name.clone(), attempts_total));
                 }
                 Err(e) => {
-                    let msg = format!("{}", e);
-                    let class = if let Some(rest) = msg.strip_prefix("HTTP ") {
-                        let code: u16 = rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|s| s.parse().ok()).unwrap_or(500);
-                        classify_status(code, &msg)
-                    } else {
-                        ErrClass::Retry // BODY-ERROR 200(过载)/网络错误 → 可重试
+                    let msg = events::redact(&format!("{}", e));
+                    // BODY-ERROR 200(过载)/网络错误/超时 → 无状态码 → 可重试
+                    let code = http_code(&msg);
+                    let class = match code {
+                        Some(c) => classify_status(c, &msg),
+                        None => ErrClass::Retry,
                     };
                     last_err = msg.chars().take(160).collect();
                     match class {
                         ErrClass::Retry if attempt < 2 => {
                             let wait = 2u64.pow(attempt) * 1000; // 2s / 4s
                             eprintln!("[route] {} 第{}次失败, {}ms 后重试: {}", p.name, attempt + 1, wait, last_err);
+                            events::emit("llm_error", json!({"provider": p.name, "attempt": attempt + 1, "class": "retry", "status": code, "delay_ms": wait, "error": last_err}));
                             tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
                         }
                         ErrClass::Retry => {
                             eprintln!("[route] {} 重试耗尽, 切下一家: {}", p.name, last_err);
                             state.cool_down(p, cooldown_secs(429));
+                            events::emit("llm_error", json!({"provider": p.name, "attempt": attempt + 1, "class": "retry-exhausted", "status": code, "error": last_err}));
+                            last_failed = Some(p.name.clone());
                             break;
                         }
                         ErrClass::Switch => {
                             eprintln!("[route] {} 不可重试错误, 冷却后切换: {}", p.name, last_err);
-                            let code = msg.strip_prefix("HTTP ").and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
-                            state.cool_down(p, cooldown_secs(code));
+                            state.cool_down(p, cooldown_secs(code.unwrap_or(0)));
+                            events::emit("llm_error", json!({"provider": p.name, "attempt": attempt + 1, "class": "switch", "status": code, "error": last_err}));
+                            last_failed = Some(p.name.clone());
                             break;
                         }
                     }

@@ -25,6 +25,8 @@ pip install freehand-rs            # PyPI shim — same fetch-at-install pattern
 
 v0.6.0 highlights: built-in Volcano Engine doubao-seed-2.1-turbo provider slot (activate with `ARK_API_KEY`), `/set` wizard inside chat to switch LLM anytime (`/set show` / `/set reset`), auto direct-connect for CN endpoints, doctor now probes ARK.
 
+v0.6.5 highlights: **agent control plane (`ctl`)** — a local daemon with a crash-safe task queue, immediate cancel that kills the whole process tree, per-task sandbox directory and wall-clock budget; LLM request timeout is now configurable (180 s default instead of a hard-coded 600 s); progress-bar noise is stripped from shell output.
+
 ## 3-step quick start (beginner-friendly, fill-your-key-and-go)
 
 ```bash
@@ -51,7 +53,8 @@ Full zero-base tutorial: [docs/TUTORIAL.en.md](docs/TUTORIAL.en.md) · [中文�
 - **Parallel subtasks** — independent sub-work in fresh sessions (depth-guarded), concurrent in one turn
 - **Approval gate** — 15 dangerous-command patterns refused in headless mode by default, confirmed interactively, `--yolo` override
 - **MCP client** — stdio servers via `mcpServers` config, namespaced as `mcp_{server}_{tool}` (off by default)
-- **Observability** — `--doctor` self-check, `--report` telemetry aggregate, per-turn meter line, `--serve` local dashboard
+- **Agent control plane** — `ctl` subcommands over a local daemon: async submit, status / tail / cancel, per-task sandbox dir, wall-clock budget, crash-safe queue
+- **Observability** — `--doctor` self-check, `--report` telemetry aggregate, per-turn meter line, `--serve` local dashboard, JSONL event stream per task
 
 ## All commands
 
@@ -65,6 +68,28 @@ Full zero-base tutorial: [docs/TUTORIAL.en.md](docs/TUTORIAL.en.md) · [中文�
 | `freehand-rs --skills <dir> -p …` | Inject skill notes (*.md, SKILL.md first) |
 | `freehand-rs --serve [port]` | Read-only local status dashboard |
 | `freehand-rs -p … --yolo` | Allow dangerous commands in headless mode |
+| `freehand-rs -p … --max-seconds N` | Wall-clock budget per task (default 1800 s from config, `0` = unlimited) |
+| `freehand-rs ctl …` | Agent control plane — see below |
+
+## Agent control plane: `freehand-rs ctl`
+
+Other agents (or scripts) drive freehand-rs through a local daemon: submit a task, poll status, tail events, cancel. The daemon starts on demand on first use and listens on `127.0.0.1` only (token in `~/.freehand/daemon.json`).
+
+```bash
+freehand-rs ctl submit -p "summarize README.md into 3 bullets"     # async → {"task_id":…, "state":"queued", …}
+freehand-rs ctl submit -p "…" --wait                               # blocks; stdout = one JSON with the final state
+freehand-rs ctl submit -p "…" --workdir /abs/project --max-seconds 600
+freehand-rs ctl status <id> | tail <id> | wait <id> | list | cancel <id>
+freehand-rs ctl up | down | heartbeat
+```
+
+- **Exit codes** (stable contract): `0` ok · `1` task failed / cancelled / over budget · `2` daemon unreachable · `3` wait timed out (task still alive) · `4` usage error or task not found
+- **stdout is always a single JSON document** — safe to pipe into `jq` or a script; progress receipts go to stderr
+- **Every task gets its own working directory** — default sandbox `~/.freehand/work/<task_id>/`; pass `--workdir <absolute path>` to work on an existing project
+- **Wall-clock budget** — a task stops at `--max-seconds` (default `task_timeout_s` = 1800 s, `0` = unlimited) with final state `timeout`
+- **Cancel is immediate** — `ctl cancel` aborts the running LLM call or tool within about a second and kills the whole process tree
+- **Crash-safe queue** — on restart, tasks left `running` / `queued` by a dead daemon are marked `failed` (`interrupted: true`) and are **never** re-run silently; resubmit if needed
+- **Events** — `~/.freehand/tasks/<id>/events.jsonl` (`turn_start`, `llm_try`, `llm_error`, `route_switch`, `llm_done`, `tool_call` with a ≤200-char redacted summary, `tools_done`, `task_stop`, `task_end`); snapshot in `status.json`
 
 ## Configuration (optional)
 
@@ -78,10 +103,15 @@ Full zero-base tutorial: [docs/TUTORIAL.en.md](docs/TUTORIAL.en.md) · [中文�
      "priority": 1, "daily_budget": 1900, "window_tokens": 131072}
   ],
   "max_turns": 500,
+  "llm_timeout_s": 180,
+  "task_timeout_s": 1800,
   "hooks": {"on_task_done": "echo done >> ~/freehand.log"},
   "mcpServers": {"my-server": {"command": "python", "args": ["server.py"]}}
 }
 ```
+
+- `llm_timeout_s` — per-LLM-request timeout in seconds (a provider may override it with its own `llm_timeout_s`); `task_timeout_s` — default wall-clock budget per task, `0` = unlimited
+- Set `FREEHAND_CONFIG=/path/to/other.json` to use a different config file (multi-profile / testing)
 
 ## Security model
 
@@ -92,6 +122,7 @@ Full zero-base tutorial: [docs/TUTORIAL.en.md](docs/TUTORIAL.en.md) · [中文�
 ## Tests
 
 ```bash
+cargo test                      # unit tests (pure functions, no network)
 bash tests/verify_routing.sh   # routing: ledger / cooldown failover / budget gate
 bash tests/task_suite.sh       # 5-tier tasks: correctness + latency/token
 bash tests/perf_bench.sh       # 6-dimension benchmark
