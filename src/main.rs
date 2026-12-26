@@ -8,6 +8,9 @@
 // 用法: -p "任务" 无头 / -c 续会话 / --doctor 自检 / --report 遥测报告 / --skills <目录> 注入技能
 
 mod config;
+mod ctl;
+mod daemon;
+mod events;
 mod mcp;
 mod mcpserver;
 mod ops;
@@ -59,55 +62,120 @@ fn load_keys_env() {
     }
 }
 
-/// v5.6 小白友好: --setup 交互向导, 生成 ~/.freehand/keys.env
-fn run_setup() {
+/// v5.11 小白友好: --setup 分步向导 — 注册图文引导 + 写入即真实测通 + 失败换渠道
+async fn run_setup() {
     println!("═══ freehand-rs 配置向导 ═══");
-    if let Some(home) = dirs::home_dir() {
-        println!("密钥将写入: {} (纯文本, 请勿外传/勿提交到任何仓库)", home.join(".freehand/keys.env").display());
+    let keys_path = dirs::home_dir().map(|h| h.join(".freehand").join("keys.env"));
+    if let Some(p) = &keys_path {
+        println!("密钥将写入: {} (纯文本, 请勿外传、勿提交到任何仓库)", p.display());
     }
-    println!("两个渠道都免费: OpenRouter(openrouter.ai/keys) · 魔搭(modelscope.cn, 每日2000次)");
-    println!("回车跳过不想填的项; 至少填一个即可使用。
-");
-    let ask = |prompt: &str| -> String {
-        print!("{} ", prompt);
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-        let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line);
-        line.trim().to_string()
-    };
-    let mut out = String::from("# freehand-rs 密钥配置(--setup 生成)
-# 注意: 本文件含密钥, 请勿外传、勿提交到任何仓库
-");
-    let or = ask("1/2 OpenRouter API Key:");
-    if !or.is_empty() { out.push_str(&format!("OPENROUTER_API_KEY={}
-", or)); }
-    let ms = ask("2/2 ModelScope Token(推荐, 每日2000次免费):");
-    if !ms.is_empty() { out.push_str(&format!("MODELSCOPE_API_TOKEN={}
-", ms)); }
-    if or.is_empty() && ms.is_empty() {
-        println!("两项都未填写, 未生成文件。");
+    println!("没有 Key 也没关系——选「带我去申请」, 全程免费, 会复制粘贴就能配好。\n");
+    let mode = ask("\n你有 AI 平台的 API Key 吗? [1=有, 直接填  2=没有, 带我去申请(推荐)  3=跳过, 先用演示模式]: ");
+    if mode == "3" || mode.is_empty() && false {
+        println!("\n演示模式: 未配置 Key 时程序自动进入模拟输出, 可先体验完整流程。");
+        println!("随时回来配置: freehand-rs --setup");
         return;
     }
-    let strong = ask("可选: 强模型兜底 STRONG_BASE(回车跳过):");
-    if !strong.is_empty() {
-        out.push_str(&format!("STRONG_BASE={}
-", strong));
-        out.push_str(&format!("STRONG_MODEL={}
-", ask("可选: STRONG_MODEL:")));
-        out.push_str(&format!("STRONG_API_KEY={}
-", ask("可选: STRONG_API_KEY:")));
+    // 渠道表: (环境变量名, 名称, base, 测试模型, 注册图文)
+    let channels: Vec<(&str, &str, &str, &str, &str)> = vec![
+        ("MODELSCOPE_API_TOKEN", "魔搭 ModelScope(推荐: 国内直连, 每日 2000 次免费)",
+            "https://api-inference.modelscope.cn/v1", "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "  1. 打开 https://modelscope.cn 并登录(手机号或支付宝扫码)\n  2. 右上角头像 → 「访问令牌」(或直接打开 modelscope.cn/my/mytoken)\n  3. 点「新建令牌」→ 复制 ms- 开头的串"),
+        ("SILICONFLOW_API_KEY", "硅基流动 SiliconFlow(国内直连, 免费模型清单)",
+            "https://api.siliconflow.cn/v1", "Qwen/Qwen2.5-7B-Instruct",
+            "  1. 打开 https://cloud.siliconflow.cn 注册并登录\n  2. 左侧菜单「API 密钥」→「新建 API 密钥」\n  3. 复制 pk- 开头的串"),
+        ("OPENROUTER_API_KEY", "OpenRouter(海量免费模型, 需能访问国际网络)",
+            "https://openrouter.ai/api/v1", "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "  1. 打开 https://openrouter.ai 注册(谷歌账号或邮箱)\n  2. 打开 https://openrouter.ai/keys → 点「Create Key」\n  3. 复制 sk-or-v1- 开头的串"),
+    ];
+    let mut verified: Option<(String, String)> = None;
+    'outer: loop {
+        let choice = ask("\n选免费渠道 [1=魔搭(推荐)  2=硅基流动  3=OpenRouter]: ");
+        let idx = match choice.as_str() { "2" => 1, "3" => 2, _ => 0 };
+        let (env_name, cname, base, model, guide) = channels[idx];
+        println!("\n── {} · 注册三步 ──\n{}", cname, guide);
+        let key = ask("\n粘贴 API Key (直接回车=换一个渠道): ");
+        if key.is_empty() { continue; }
+        println!("正在真实测通(发一条你好, 约 10 秒)…");
+        match verify_key(base, model, &key).await {
+            Ok(ms) => {
+                println!("✓ 连通成功: {} 响应 {} ms — Key 有效, 可放心使用!", model, ms);
+                verified = Some((env_name.to_string(), key));
+                break 'outer;
+            }
+            Err(e) => {
+                println!("✗ 测通失败: {}", e);
+                let act = ask("  接下来 [r=重试(重新粘贴)  c=换一个渠道  q=先跳过]: ");
+                if act == "q" { break 'outer; }
+                continue; // r 或其他输入都回到粘贴环节(同一渠道)
+            }
+        }
     }
-    if let Some(home) = dirs::home_dir() {
-        let d = home.join(".freehand");
-        let _ = std::fs::create_dir_all(&d);
-        let p = d.join("keys.env");
-        std::fs::write(&p, out).expect("写 keys.env 失败");
-        println!("
-✓ 已写入 {}。
-现在可以直接使用:
-  freehand-rs -p \"你的任务\"
-自检:
-  freehand-rs --doctor", p.display());
+    match verified {
+        None => {
+            println!("\n未配置 Key — 演示模式可用, 随时回来: freehand-rs --setup");
+        }
+        Some((env_name, key)) => {
+            // 合并写 keys.env: 保留既有其它行, 只更新本次渠道的行
+            let mut lines: Vec<String> = keys_path.as_ref()
+                .filter(|p| p.exists())
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|t| t.lines().map(|s| s.to_string()).filter(|l| !l.starts_with(&format!("{}=", env_name))).collect())
+                .unwrap_or_else(|| vec!["# freehand-rs 密钥配置(--setup 生成)".into(), "# 注意: 本文件含密钥, 请勿外传、勿提交到任何仓库".into()]);
+            lines.push(format!("{}={}", env_name, key));
+            if let Some(p) = &keys_path {
+                if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+                let _ = std::fs::write(p, lines.join("\n") + "\n");
+                println!("\n✓ 已写入 {}", p.display());
+            }
+            println!("\n现在可以直接使用:");
+            println!("  freehand-rs -p \"你的任务\"   (无头执行一个任务)");
+            println!("  freehand-rs                 (交互模式)");
+            println!("  freehand-rs --doctor        (自检)");
+            println!("想再加一个渠道做备份? 重跑 freehand-rs --setup 即可, 已有配置不会被覆盖。");
+        }
+    }
+}
+
+fn ask(prompt: &str) -> String {
+    print!("{}", prompt);
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    line.trim().to_string()
+}
+
+/// 真实测通: 发一条真实对话(非 ping), 401/403/429/超时都有人话解释
+async fn verify_key(base: &str, model: &str, key: &str) -> Result<u128, String> {
+    let client = if crate::config::is_cn_endpoint(base) { crate::router::http_noproxy() } else { crate::router::http() };
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "你好"}],
+        "max_tokens": 8, "stream": false
+    });
+    let t0 = std::time::Instant::now();
+    let resp = client
+        .post(format!("{}/chat/completions", base.trim_end_matches('/')))
+        .bearer_auth(key)
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("网络请求失败({}) — 国内渠道请确认没有全局代理拦截直连", e))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    match status {
+        200 => {
+            let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| "响应非 JSON".to_string())?;
+            if v["error"].is_null() {
+                Ok(t0.elapsed().as_millis())
+            } else {
+                Err(format!("服务端返回错误: {}", v["error"].to_string().chars().take(120).collect::<String>()))
+            }
+        }
+        401 | 403 => Err("Key 无效(401/403) — 请检查是否复制完整、令牌是否已生效".into()),
+        429 => Err("触发限流(429) — Key 本身有效, 稍后再试或换一个渠道".into()),
+        s => Err(format!("HTTP {} — {}", s, text.chars().take(160).collect::<String>())),
     }
 }
 
@@ -231,6 +299,16 @@ fn git_checkpoint(turn: u64, headless: bool) {
 }
 
 // ---------------- CLI ----------------
+/// 子命令集
+#[derive(clap::Subcommand, Debug)]
+enum Cmd {
+    /// agent 控制面: freehand-rs ctl <submit|status|tail|wait|list|cancel|heartbeat|up|down>
+    Ctl {
+        #[command(subcommand)]
+        cmd: ctl::Ctl,
+    },
+}
+
 #[derive(Parser)]
 #[command(name = "freehand-rs", version, about = "Freehand-style minimal agent harness (Rust) — 内置 LLM 分流")]
 struct Args {
@@ -261,6 +339,14 @@ struct Args {
     /// MCP stdio server 模式(供 MCP 客户端把本 agent 当工具调用)
     #[arg(long)]
     mcp_serve: bool,
+
+    /// 常驻守护进程模式(内部: ctl up 拉起)
+    #[arg(long, hide = true)]
+    daemon: bool,
+
+    /// 子命令
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
 
     /// 危险命令放行(无头模式默认拦截; 交互模式改为逐条确认)
     #[arg(long)]
@@ -299,6 +385,11 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
         }
         sess.turn += 1;
         sess.save().ok();
+        // A2A: 协作取消位(当前 turn 结束即停) + turn 事件
+        if events::is_cancelled() {
+            return TurnOutcome { status: "cancelled".into(), reply: "cancelled by request".into(), calls: calls_total, attempts: attempts_total, providers: providers_used, turns: sess.turn - start_turn };
+        }
+        events::emit("turn_start", json!({"turn": sess.turn, "__patch": {"turn": sess.turn, "phase": "llm_call"}}));
 
         // 上下文压缩(硬阈值 85% × 最小窗口)
         let min_window = cfg.providers.iter().map(|p| p.window_tokens).min().unwrap_or(131_072);
@@ -323,6 +414,7 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
         sess.in_tok += usage.in_tok;
         sess.cached_tok += usage.cached;
         sess.out_tok += usage.out_tok;
+        events::emit("llm_done", json!({"provider": prov_name, "turn": sess.turn, "in_tok": usage.in_tok, "out_tok": usage.out_tok, "cached": usage.cached, "attempts": attempts, "__patch": {"provider": prov_name, "turn": sess.turn, "phase": "tools"}}));
 
         // 消化输出: 收集 function_call 与 assistant 文本; reasoning 原样保留入 transcript
         let mut new_items = Vec::new();
@@ -377,13 +469,13 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
         }
 
         // ── 工具执行: shell/file 类串行(有序依赖), subtask 并行(A5) ──
-        enum Pending { Bad(String), Shell(String, u64), Read(Value), Write(Value), Edit(Value), Grep(Value), Sub(String), Mcp(String, Value) }
-        let mut classified: Vec<(String, Pending)> = Vec::new();
+        enum Pending { Bad(String), Shell(String, u64), Read(Value), Write(Value), Edit(Value), Grep(Value), WebSearch(Value), Sub(String), Mcp(String, Value) }
+        let mut classified: Vec<(String, String, Pending)> = Vec::new();
         for (call_id, name, arguments) in &pending_calls {
             let parsed: Value = match serde_json::from_str(arguments) {
                 Ok(v) => v,
                 Err(e) => {
-                    classified.push((call_id.clone(), Pending::Bad(format!("{}: arguments must be a JSON object; nothing was run ({})", name, e))));
+                    classified.push((call_id.clone(), name.clone(), Pending::Bad(format!("{}: arguments must be a JSON object; nothing was run ({})", name, e))));
                     continue;
                 }
             };
@@ -400,15 +492,17 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
                 "write_file" => Pending::Write(parsed),
                 "edit_file" => Pending::Edit(parsed),
                 "grep" => Pending::Grep(parsed),
+                "web_search" => Pending::WebSearch(parsed),
                 n if n.starts_with("mcp_") => Pending::Mcp(n.to_string(), parsed),
                 other => Pending::Bad(format!("{}: unknown tool; nothing was run", other)),
             };
-            classified.push((call_id.clone(), p));
+            classified.push((call_id.clone(), name.clone(), p));
         }
 
         let mut outputs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         // 串行: shell / 文件 / grep(有序依赖)
-        for (call_id, p) in &classified {
+        for (call_id, tname, p) in &classified {
+            events::emit("tool_call", json!({"tool": tname, "call_id": call_id, "__patch": {"phase": format!("tool:{}", tname)}}));
             let (out, changed): (String, Option<String>) = match p {
                 Pending::Bad(msg) => (msg.clone(), None),
                 Pending::Shell(command, timeout_s) => {
@@ -423,8 +517,9 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
                         } else {
                             confirm_interactive(command, &why)
                         };
-                        if !allowed {
-                            eprintln!("[gate] 危险命令已拦截({}): {}", why, command);
+                    if !allowed {
+                        eprintln!("[gate] 危险命令已拦截({}): {}", why, command);
+                        events::emit("gate_blocked", json!({"command": command, "why": why, "__patch": {"phase": "gate_blocked"}}));
                             (
                                 format!("危险命令被拦截(原因: {}) — 命令未执行。若确需执行: 交互模式在确认提示输入 y; 无头模式加 --yolo 参数重跑", why),
                                 None,
@@ -440,6 +535,7 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
                 Pending::Write(v) => run_write_file(v),
                 Pending::Edit(v) => run_edit_file(v),
                 Pending::Grep(v) => (run_grep(v), None),
+                Pending::WebSearch(v) => (tools::run_web_search(v).await, None),
                 Pending::Mcp(ns, v) => (mcp::dispatch(ns, v.clone()).await, None),
                 Pending::Sub(_) => continue, // 并行阶段处理
             };
@@ -448,9 +544,10 @@ async fn run_loop(cfg: &Config, sess: &mut Session, state: &mut RouterState, max
             }
             outputs.insert(call_id.clone(), out);
         }
+        events::emit("tools_done", json!({"count": outputs.len(), "__patch": {"phase": "turn_end"}}));
         // 并行: subtask
         let subs: Vec<(String, String)> = classified.iter()
-            .filter_map(|(cid, p)| match p {
+            .filter_map(|(cid, _tname, p)| match p {
                 Pending::Sub(prompt) => Some((cid.clone(), prompt.clone())),
                 _ => None,
             })
@@ -536,8 +633,16 @@ async fn main() {
     load_keys_env();
     let args = Args::parse();
     if args.setup {
-        run_setup();
+        run_setup().await;
         return;
+    }
+    if args.daemon {
+        daemon::run().await;
+        return;
+    }
+    if let Some(Cmd::Ctl { cmd }) = args.cmd {
+        let code = ctl::dispatch(cmd).await;
+        std::process::exit(code);
     }
     if args.mcp_serve {
         if let Err(e) = mcpserver::serve().await { eprintln!("[mcp-serve] 异常退出: {e}"); }
