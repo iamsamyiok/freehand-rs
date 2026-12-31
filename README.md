@@ -54,6 +54,7 @@ Full zero-base tutorial: [docs/TUTORIAL.en.md](docs/TUTORIAL.en.md) · [中文�
 - **Approval gate** — 15 dangerous-command patterns refused in headless mode by default, confirmed interactively, `--yolo` override
 - **MCP client** — stdio servers via `mcpServers` config, namespaced as `mcp_{server}_{tool}` (off by default)
 - **Agent control plane** — `ctl` subcommands over a local daemon: async submit, status / tail / cancel, per-task sandbox dir, wall-clock budget, crash-safe queue
+- **ctlplane protocol** — the control plane above is [ctlplane](https://github.com/iamsamyiok/ctlplane) v0.1 conformant: stable exit codes, single-JSON stdout, JSONL events with `since`, immediate tree-kill cancel, wall-clock budgets, restart reconciliation, capability negotiation via `/api/heartbeat`.
 - **Observability** — `--doctor` self-check, `--report` telemetry aggregate, per-turn meter line, `--serve` local dashboard, JSONL event stream per task
 
 ## All commands

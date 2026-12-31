@@ -30,6 +30,7 @@ pub struct Job {
     prompt: String,
     workdir: Option<PathBuf>, // None = 默认沙箱 ~/.freehand/work/<id>
     max_seconds: Option<u64>, // None = 配置默认 task_timeout_s; Some(0) = 不限
+    session_id: String,       // ctlplane: 会话续接键; 未指定时每任务独立(同 id, 行为不变)
 }
 
 pub struct Shared {
@@ -53,7 +54,7 @@ fn write_daemon_json(port: u16, token: &str) {
     let _ = std::fs::create_dir_all(home().join(".freehand"));
     let v = json!({
         "pid": std::process::id(), "port": port, "token": token,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": env!("CARGO_PKG_VERSION"), "protocol_version": "0.1",
         "started_ms": events::now_ms(), "last_beat_ms": events::now_ms(),
     });
     let _ = std::fs::write(daemon_json(), serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -181,7 +182,7 @@ async fn run_job(shared: &Arc<Shared>, state: &mut RouterState, job: Job) {
     let cfg = crate::config::load_config_full();
     let budget = job.max_seconds.unwrap_or(cfg.task_timeout_s);
     let workdir = job.workdir.clone();
-    let mut sess = match crate::session::Session::named(&home(), &format!("sess-{}", job.id)) {
+    let mut sess = match crate::session::Session::named(&home(), &format!("sess-{}", job.session_id)) {
         Ok(s) => s,
         Err(e) => {
             events::begin_task(&job.id, &job.prompt, workdir.as_deref(), budget, true);
@@ -372,7 +373,7 @@ fn err(code: u16, msg: &str) -> Result<(u16, Value), (u16, Value)> {
 
 fn api_task(req: &Req, shared: &Arc<Shared>) -> Result<(u16, Value), (u16, Value)> {
     let v: Value = serde_json::from_str(req.body.trim())
-        .map_err(|_| (400, json!({"error": "body must be JSON {\"prompt\": ..., \"workdir\"?: ..., \"max_seconds\"?: ...}"})))?;
+        .map_err(|_| (400, json!({"error": "body must be JSON {\"prompt\": ..., \"workdir\"?: ..., \"max_seconds\"?: ..., \"session_id\"?: ...}"})))?;
     let prompt = v["prompt"].as_str().unwrap_or("").trim().to_string();
     if prompt.is_empty() {
         return err(400, "prompt is required");
@@ -398,11 +399,16 @@ fn api_task(req: &Req, shared: &Arc<Shared>) -> Result<(u16, Value), (u16, Value
     };
     let n = shared.id_seq.fetch_add(1, Ordering::Relaxed);
     let id = format!("t-{:x}-{:03x}", events::now_ms(), n & 0xfff);
+    let session_id = match v.get("session_id").and_then(|x| x.as_str()) {
+        Some(s) if !s.is_empty() && s.len() <= 80 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => s.to_string(),
+        Some(_) => return err(400, "session_id must be 1-80 ASCII letters, digits, '-' or '_'"),
+        None => format!("chat-{}", id),
+    };
     let workdir_display = match &workdir {
         Some(p) => p.display().to_string(),
         None => events::work_root().join(&id).display().to_string(),
     };
-    shared.queue.lock().unwrap().push_back(Job { id: id.clone(), prompt: prompt.clone(), workdir, max_seconds });
+    shared.queue.lock().unwrap().push_back(Job { id: id.clone(), prompt: prompt.clone(), workdir, max_seconds, session_id: session_id.clone() });
     // 排队即落 status.json: 排队任务也有可查状态(404 只留给真正不存在的 id)
     {
         let dir = events::tasks_root().join(&id);
@@ -413,19 +419,27 @@ fn api_task(req: &Req, shared: &Arc<Shared>) -> Result<(u16, Value), (u16, Value
                 "task_id": id, "prompt": prompt.chars().take(200).collect::<String>(),
                 "state": "queued", "terminal": false, "phase": "queued",
                 "queued_ms": events::now_ms(), "last_event_ms": events::now_ms(),
-                "workdir": workdir_display, "max_seconds": max_seconds,
+                "workdir": workdir_display, "max_seconds": max_seconds, "session_id": session_id,
             }))
             .unwrap_or_default(),
         );
     }
     let pos = shared.queue.lock().unwrap().len();
-    ok(200, json!({"task_id": id, "state": "queued", "queue_pos": pos, "workdir": workdir_display, "max_seconds": max_seconds}))
+    // 会话键持久一份: 运行/终态期间 status.json 被 events 重写也不丢 session_id
+    let _ = std::fs::write(events::tasks_root().join(&id).join("session.txt"), &session_id);
+    ok(200, json!({"task_id": id, "state": "queued", "queue_pos": pos, "workdir": workdir_display, "max_seconds": max_seconds, "session_id": session_id}))
 }
 
 fn api_task_status(id: &str) -> Result<(u16, Value), (u16, Value)> {
     match events::read_task_status(id) {
         Some(mut st) => {
             let state = st["state"].as_str().unwrap_or("").to_string();
+            if st.get("session_id").is_none() {
+                if let Ok(sid) = std::fs::read_to_string(events::tasks_root().join(id).join("session.txt")) {
+                    let sid = sid.trim();
+                    if !sid.is_empty() { st["session_id"] = json!(sid); }
+                }
+            }
             st["terminal"] = json!(events::is_terminal(&state));
             if state == "running" {
                 let age = events::now_ms().saturating_sub(st["last_event_ms"].as_u64().unwrap_or(0));
@@ -494,6 +508,9 @@ fn api_heartbeat(shared: &Arc<Shared>) -> Result<(u16, Value), (u16, Value)> {
         "queue_len": shared.queue.lock().unwrap().len(),
         "current_task": running,
         "reconciled_at_startup": {"running": rec.0, "queued": rec.1},
+        "protocol_version": "0.1",
+        "capabilities": ["events.since", "events.jsonl", "cancel.immediate", "cancel.tree-kill",
+                         "sandbox.workdir", "sessions", "config.api", "reconciliation"],
     }))
 }
 

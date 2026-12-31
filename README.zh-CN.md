@@ -133,3 +133,5 @@ bash tests/perf_bench.sh       # 六维性能基准
 ## License
 
 MIT
+
+- **ctlplane 协议** — 上面的控制面符合 [ctlplane](https://github.com/iamsamyiok/ctlplane) v0.1：退出码契约、stdout 单 JSON、JSONL 事件流(since 语义)、即时杀树取消、墙钟预算、重启对账、心跳能力协商。

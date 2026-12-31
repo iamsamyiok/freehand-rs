@@ -59,3 +59,8 @@ src/ctl.rs     control-plane client: submit/status/tail/wait/list/cancel/up/down
 - GitHub Releases attach the **zero-key** build (never embed real keys into public artifacts).
 - Full-key builds are private (cloud drive), never published.
 - After release: run `python C:/Tools/announce/announce.py --repo freehand-rs --version <tag> ...` to generate announcement packs.
+
+## ctlplane 协议(2026-12-30)
+
+- daemon/ctl 实现公开规范 [ctlplane](https://github.com/iamsamyiok/ctlplane) v0.1：改 daemon API 前先读该规范——退出码、stdout 单 JSON、事件信封 {seq,ts,type,data}、取消杀树、重启对账、heartbeat 的 protocol_version/capabilities 都是规范面, 不许随手改。
+- daemon 任务带 session_id(未指定=每任务独立), 会话目录 sess-<session_id>; status.json 的 session_id 兜底读 tasks_root/<id>/session.txt。
